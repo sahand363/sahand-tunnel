@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
@@ -196,10 +195,6 @@ func defaultSpoofNativeConfig() *SpoofNativeConfig {
 			StatusBadge:     "DISCONNECTED",
 			ActiveAdapter:   "pure",
 			ActivePath:      "NONE",
-		},
-		Tester: SpoofTesterStatus{
-			Status: "idle",
-			Passed: []SpoofTesterResult{},
 		},
 	}
 	applySpoofNativeRoleDefaults(cfg)
@@ -646,7 +641,7 @@ func validateSpoofNativeReady(s *SpoofNativeConfig) error {
 		return errors.New("the other server's public IP must be a valid IPv4 address (the spoof core operates on IPv4)")
 	}
 	if len(s.SpoofIPs) == 0 {
-		return errors.New("no Spoof Source IPv4 configured: run the Method 27 Spoof IP Tester or enter at least one valid IPv4 address")
+		return errors.New("no Spoof Source IPv4 configured: enter at least one valid source IPv4 address (find them with your external spoof tester)")
 	}
 	if !spoofTransportOK(s.SendTransport) || !spoofTransportOK(s.RecvTransport) {
 		return fmt.Errorf("transports must be one of %s", strings.Join(spoofTransports, ", "))
@@ -772,152 +767,6 @@ func stopLinuxSpoofNativeServices(s *SpoofNativeConfig) {
 	if s != nil {
 		s.ServiceEnabled = false
 	}
-}
-
-// ============================================================================
-// 3. INDEPENDENT METHOD 27 SPOOF IP TESTER (/etc/spoof-m27/tester-sources.txt)
-// ============================================================================
-
-var (
-	spoofM27TesterMu     sync.Mutex
-	spoofM27TesterCur    = SpoofTesterStatus{Status: "idle", Passed: []SpoofTesterResult{}}
-	spoofM27TesterCancel context.CancelFunc
-	spoofM27TesterStart  time.Time
-	spoofM27TesterDur    time.Duration
-	spoofM27TesterWG     sync.WaitGroup
-)
-
-func getSpoofM27TesterStatusView() SpoofTesterStatus {
-	spoofM27TesterMu.Lock()
-	defer spoofM27TesterMu.Unlock()
-	st := spoofM27TesterCur
-	if st.Status == "running" && spoofM27TesterDur > 0 {
-		p := int(time.Since(spoofM27TesterStart) * 100 / spoofM27TesterDur)
-		if p > 99 {
-			p = 99
-		}
-		if p < 0 {
-			p = 0
-		}
-		st.Progress = p
-	}
-	if st.Passed == nil {
-		st.Passed = []SpoofTesterResult{}
-	}
-	return st
-}
-
-func startSpoofM27TesterProcess(req SpoofTesterRequest) error {
-	req = req.normalize()
-	if req.Mode != "sender" && req.Mode != "receiver" {
-		return errors.New("tester mode must be sender or receiver")
-	}
-	if req.Mode == "sender" && cleanSpoofHost(req.DstIP) == "" {
-		return errors.New("destination IP (the receiver server's IPv4) is required in sender mode")
-	}
-	var cleanedSources []string
-	for _, s := range req.Sources {
-		for _, part := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == '\n' || r == '\r' }) {
-			trimmed := strings.TrimSpace(part)
-			if trimmed != "" {
-				cleanedSources = append(cleanedSources, trimmed)
-			}
-		}
-	}
-	if len(cleanedSources) == 0 {
-		return errors.New("add at least one source IP, range, or CIDR to test")
-	}
-	binPath, binOK, _ := findSpoofBinaryPath()
-	if !binOK {
-		return errors.New("the spoof binary is not installed (click 'Install Spoof Binary' first)")
-	}
-
-	spoofM27TesterMu.Lock()
-	if spoofM27TesterCur.Status == "running" {
-		spoofM27TesterMu.Unlock()
-		return errors.New("a Method 27 spoof tester run is already in progress")
-	}
-	if err := os.MkdirAll(spoofM27Dir, 0700); err != nil {
-		spoofM27TesterMu.Unlock()
-		return err
-	}
-	srcFile := filepath.Join(spoofM27Dir, "tester-sources.txt")
-	if err := os.WriteFile(srcFile, []byte(strings.Join(cleanedSources, "\n")+"\n"), 0600); err != nil {
-		spoofM27TesterMu.Unlock()
-		return err
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	spoofM27TesterCancel = cancel
-	spoofM27TesterStart = time.Now()
-	spoofM27TesterDur = time.Duration(req.Timeout) * time.Second
-	spoofM27TesterCur = SpoofTesterStatus{
-		Status:   "running",
-		Mode:     req.Mode,
-		Protocol: req.Protocol,
-		Started:  spoofM27TesterStart.Format(time.RFC3339),
-		Passed:   []SpoofTesterResult{},
-	}
-	spoofM27TesterMu.Unlock()
-
-	args := []string{
-		"tester",
-		"--mode", req.Mode,
-		"--protocol", req.Protocol,
-		"--src-list", srcFile,
-		"--timeout", strconv.Itoa(req.Timeout),
-		"--packet-count", strconv.Itoa(req.PacketCount),
-		"--max-loss", strconv.FormatFloat(req.MaxLoss, 'f', -1, 64),
-	}
-	if req.Mode == "sender" {
-		args = append(args, "--dst-ip", cleanSpoofHost(req.DstIP), "--dst-port", strconv.Itoa(req.DstPort))
-	}
-
-	spoofM27TesterWG.Add(1)
-	go func() {
-		defer spoofM27TesterWG.Done()
-		cmd := exec.CommandContext(ctx, binPath, args...)
-		outBytes, err := cmd.CombinedOutput()
-		out := string(outBytes)
-		passed := parseSpoofTesterOutput(out)
-
-		spoofM27TesterMu.Lock()
-		defer spoofM27TesterMu.Unlock()
-		if ctx.Err() != nil {
-			return
-		}
-		spoofM27TesterCancel = nil
-		spoofM27TesterCur.Finished = time.Now().Format(time.RFC3339)
-		spoofM27TesterCur.Progress = 100
-		spoofM27TesterCur.Passed = passed
-		if err != nil {
-			spoofM27TesterCur.Status = "error"
-			spoofM27TesterCur.Error = extractSpoofTesterErr(out, err)
-			return
-		}
-		spoofM27TesterCur.Status = "done"
-	}()
-	return nil
-}
-
-func stopSpoofM27TesterProcess() {
-	spoofM27TesterMu.Lock()
-	cancel := spoofM27TesterCancel
-	if spoofM27TesterCur.Status == "running" {
-		spoofM27TesterCur.Status = "stopped"
-		spoofM27TesterCur.Finished = time.Now().Format(time.RFC3339)
-	}
-	spoofM27TesterMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-}
-
-func clearSpoofM27TesterStatus() {
-	spoofM27TesterMu.Lock()
-	if spoofM27TesterCur.Status != "running" {
-		spoofM27TesterCur = SpoofTesterStatus{Status: "idle", Passed: []SpoofTesterResult{}}
-	}
-	spoofM27TesterMu.Unlock()
 }
 
 // ============================================================================
@@ -1064,7 +913,7 @@ func querySpoofNativeRuntimeHealth(peerID string, s *SpoofNativeConfig) SpoofNat
 	case s != nil && len(s.SpoofIPs) == 0:
 		h.ConnectionState = "DISCONNECTED"
 		h.StatusBadge = "NO SPOOF IP CONFIGURED"
-		h.WarningBanner = "Enter at least one Spoof Source IPv4 address (or run the Spoof IP Tester) and click Save."
+		h.WarningBanner = "Enter at least one Spoof Source IPv4 address and click Save."
 
 	case lastErr != "":
 		h.ConnectionState = "SPOOF FAILED"

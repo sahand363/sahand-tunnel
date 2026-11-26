@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/hmac"
@@ -21,7 +20,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -60,7 +58,7 @@ const (
 	spoofWGCmdSync      byte = 0x02
 	spoofWGCmdTCP       byte = 0x03
 	spoofWGCmdUDP       byte = 0x04
-	spoofWGCmdVerifyCap byte = 0x05
+	spoofWGCmdVerifyCap byte = 0x05 // reserved (spoof capability check removed; use the external tester)
 )
 
 var spoofTransports = []string{"tcp", "udp", "icmp", "icmpv6"}
@@ -684,7 +682,7 @@ func validateSpoofWGReady(s *SpoofWGConfig) error {
 		return errors.New("the other server's public IP must be a valid IPv4 address (the spoof core works over IPv4 only)")
 	}
 	if len(s.SpoofIPs) == 0 {
-		return errors.New("no spoof IP set: run the tester or enter at least one usable IPv4 address")
+		return errors.New("no spoof IP set: enter at least one usable source IPv4 address (find them with your external spoof tester)")
 	}
 	if strings.TrimSpace(s.WGPeerPub) == "" {
 		return errors.New("peer WireGuard public key is missing: generate the bundle on the Iran server and import it on the foreign server first")
@@ -849,217 +847,6 @@ func stopLinuxSpoofAndWGServices(s *SpoofWGConfig) {
 	if s != nil {
 		s.ServiceEnabled = false
 	}
-}
-
-// ============================================================================
-// 4. SPOOF IP TESTER (`spoof tester` SUBCOMMAND FROM spoof_tester.go)
-// ============================================================================
-
-var (
-	spoofTesterMu     sync.Mutex
-	spoofTesterCur    = SpoofTesterStatus{Status: "idle", Passed: []SpoofTesterResult{}}
-	spoofTesterCancel context.CancelFunc
-	spoofTesterStart  time.Time
-	spoofTesterDur    time.Duration
-	spoofTesterWG     sync.WaitGroup
-	spoofTesterLineRe = regexp.MustCompile(`^(\d{1,3}(?:\.\d{1,3}){3})\s+(\d+)/(\d+)\s+([\d.]+)%`)
-)
-
-type SpoofTesterRequest struct {
-	Action      string   `json:"action"`       // "start" | "stop" | "clear"
-	Mode        string   `json:"mode"`         // "sender" | "receiver"
-	Protocol    string   `json:"protocol"`     // "tcp" | "icmp"
-	Sources     []string `json:"sources"`      // IPs / ranges / CIDRs
-	DstIP       string   `json:"dst_ip"`       // sender: receiver server's public IP
-	DstPort     int      `json:"dst_port"`     // default 80
-	Timeout     int      `json:"timeout"`      // receiver timeout (sec), default 30
-	PacketCount int      `json:"packet_count"` // packets per source IP, default 10
-	MaxLoss     float64  `json:"max_loss"`     // max accepted packet loss %, default 20
-}
-
-func (r SpoofTesterRequest) normalize() SpoofTesterRequest {
-	if r.Protocol != "tcp" && r.Protocol != "icmp" {
-		r.Protocol = "icmp"
-	}
-	if r.DstPort <= 0 || r.DstPort > 65535 {
-		r.DstPort = 80
-	}
-	if r.Timeout <= 0 || r.Timeout > 600 {
-		r.Timeout = 30
-	}
-	if r.PacketCount <= 0 || r.PacketCount > 1000 {
-		r.PacketCount = 10
-	}
-	if r.MaxLoss < 0 || r.MaxLoss > 100 {
-		r.MaxLoss = 20
-	}
-	return r
-}
-
-func getSpoofTesterStatusView() SpoofTesterStatus {
-	spoofTesterMu.Lock()
-	defer spoofTesterMu.Unlock()
-	st := spoofTesterCur
-	if st.Status == "running" && spoofTesterDur > 0 {
-		p := int(time.Since(spoofTesterStart) * 100 / spoofTesterDur)
-		if p > 99 {
-			p = 99
-		}
-		if p < 0 {
-			p = 0
-		}
-		st.Progress = p
-	}
-	if st.Passed == nil {
-		st.Passed = []SpoofTesterResult{}
-	}
-	return st
-}
-
-func parseSpoofTesterOutput(out string) []SpoofTesterResult {
-	var res []SpoofTesterResult
-	sc := bufio.NewScanner(strings.NewReader(out))
-	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
-	for sc.Scan() {
-		m := spoofTesterLineRe.FindStringSubmatch(strings.TrimSpace(sc.Text()))
-		if m == nil {
-			continue
-		}
-		recv, _ := strconv.Atoi(m[2])
-		sent, _ := strconv.Atoi(m[3])
-		loss, _ := strconv.ParseFloat(m[4], 64)
-		res = append(res, SpoofTesterResult{
-			IP:       m[1],
-			Received: recv,
-			Sent:     sent,
-			LossPct:  loss,
-		})
-	}
-	return res
-}
-
-func extractSpoofTesterErr(out string, err error) string {
-	lines := strings.Split(strings.TrimSpace(out), "\n")
-	if last := strings.TrimSpace(lines[len(lines)-1]); last != "" {
-		return last
-	}
-	if err != nil {
-		return err.Error()
-	}
-	return "tester failed"
-}
-
-func startSpoofTesterProcess(req SpoofTesterRequest) error {
-	req = req.normalize()
-	if req.Mode != "sender" && req.Mode != "receiver" {
-		return errors.New("tester mode must be sender or receiver")
-	}
-	if req.Mode == "sender" && cleanSpoofHost(req.DstIP) == "" {
-		return errors.New("destination IP (the receiver server's IPv4) is required in sender mode")
-	}
-	var cleanedSources []string
-	for _, s := range req.Sources {
-		for _, part := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == '\n' || r == '\r' }) {
-			trimmed := strings.TrimSpace(part)
-			if trimmed != "" {
-				cleanedSources = append(cleanedSources, trimmed)
-			}
-		}
-	}
-	if len(cleanedSources) == 0 {
-		return errors.New("add at least one source IP, range, or CIDR to test")
-	}
-	binPath, binOK, _ := findSpoofBinaryPath()
-	if !binOK {
-		return errors.New("the spoof binary is not installed (click 'Install Spoof Binary' first)")
-	}
-
-	spoofTesterMu.Lock()
-	if spoofTesterCur.Status == "running" {
-		spoofTesterMu.Unlock()
-		return errors.New("a spoof tester run is already in progress")
-	}
-	if err := os.MkdirAll(spoofDir, 0700); err != nil {
-		spoofTesterMu.Unlock()
-		return err
-	}
-	srcFile := filepath.Join(spoofDir, "tester-sources.txt")
-	if err := os.WriteFile(srcFile, []byte(strings.Join(cleanedSources, "\n")+"\n"), 0600); err != nil {
-		spoofTesterMu.Unlock()
-		return err
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	spoofTesterCancel = cancel
-	spoofTesterStart = time.Now()
-	spoofTesterDur = time.Duration(req.Timeout) * time.Second
-	spoofTesterCur = SpoofTesterStatus{
-		Status:   "running",
-		Mode:     req.Mode,
-		Protocol: req.Protocol,
-		Started:  spoofTesterStart.Format(time.RFC3339),
-		Passed:   []SpoofTesterResult{},
-	}
-	spoofTesterMu.Unlock()
-
-	args := []string{
-		"tester",
-		"--mode", req.Mode,
-		"--protocol", req.Protocol,
-		"--src-list", srcFile,
-		"--timeout", strconv.Itoa(req.Timeout),
-		"--packet-count", strconv.Itoa(req.PacketCount),
-		"--max-loss", strconv.FormatFloat(req.MaxLoss, 'f', -1, 64),
-	}
-	if req.Mode == "sender" {
-		args = append(args, "--dst-ip", cleanSpoofHost(req.DstIP), "--dst-port", strconv.Itoa(req.DstPort))
-	}
-
-	spoofTesterWG.Add(1)
-	go func() {
-		defer spoofTesterWG.Done()
-		cmd := exec.CommandContext(ctx, binPath, args...)
-		outBytes, err := cmd.CombinedOutput()
-		out := string(outBytes)
-		passed := parseSpoofTesterOutput(out)
-
-		spoofTesterMu.Lock()
-		defer spoofTesterMu.Unlock()
-		if ctx.Err() != nil {
-			return
-		}
-		spoofTesterCancel = nil
-		spoofTesterCur.Finished = time.Now().Format(time.RFC3339)
-		spoofTesterCur.Progress = 100
-		spoofTesterCur.Passed = passed
-		if err != nil {
-			spoofTesterCur.Status = "error"
-			spoofTesterCur.Error = extractSpoofTesterErr(out, err)
-			return
-		}
-		spoofTesterCur.Status = "done"
-	}()
-	return nil
-}
-
-func stopSpoofTesterProcess() {
-	spoofTesterMu.Lock()
-	cancel := spoofTesterCancel
-	if spoofTesterCur.Status == "running" {
-		spoofTesterCur.Status = "stopped"
-		spoofTesterCur.Finished = time.Now().Format(time.RFC3339)
-	}
-	spoofTesterMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-}
-
-func clearSpoofTesterStatus() {
-	spoofTesterMu.Lock()
-	if spoofTesterCur.Status != "running" {
-		spoofTesterCur = SpoofTesterStatus{Status: "idle", Passed: []SpoofTesterResult{}}
-	}
-	spoofTesterMu.Unlock()
 }
 
 // ============================================================================
@@ -1304,12 +1091,6 @@ func (rt *spoofWGRuntime) handleIncomingConn(conn net.Conn) {
 			return
 		}
 		handleWebTransportParitySyncStream(conn, rt.peer.ID, remoteHost)
-
-	case spoofWGCmdVerifyCap:
-		if _, err := conn.Write([]byte{0x00}); err != nil {
-			return
-		}
-		handleSpoofCapAgentSession(conn, remoteHost, rt)
 
 	case spoofWGCmdTCP:
 		if !rt.tunnel.Enabled {

@@ -1229,3 +1229,31 @@ select:focus-visible {
     grid-template-columns: 1fr;
   }
 }
+
+/* Collapsible advanced settings (spoof methods) */
+.advanced-settings {
+  margin: 10px 0 16px;
+  border: 1px dashed rgba(148, 163, 184, 0.35);
+  border-radius: 10px;
+  padding: 8px 12px;
+}
+.advanced-settings > summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  opacity: 0.8;
+  padding: 4px 0;
+}
+.advanced-settings[open] > summary {
+  margin-bottom: 10px;
+}
+
+.spoof-quickstart {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  background: rgba(59, 130, 246, 0.08);
+  border: 1px solid rgba(59, 130, 246, 0.25);
+}

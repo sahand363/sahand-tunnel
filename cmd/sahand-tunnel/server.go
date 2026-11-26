@@ -307,7 +307,6 @@ func runServer() error {
 	mux.HandleFunc("/api/v1/tunnels/gre-frp", requireAuth(handleGREFRPAction))
 	mux.HandleFunc("/api/v1/tunnels/spoof-wg", requireAuth(handleSpoofWGAction))
 	mux.HandleFunc("/api/v1/tunnels/spoof-native", requireAuth(handleSpoofNativeAction))
-	mux.HandleFunc("/api/v1/tunnels/spoof-capability", requireAuth(handleSpoofCapabilityVerify))
 	mux.HandleFunc("/api/v1/analytics", requireAuth(handleAnalytics))
 
 	mux.HandleFunc("/assets/", requireAuth(func(w http.ResponseWriter, r *http.Request) {
@@ -369,15 +368,11 @@ func handleState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	mTime := formatMasterClock(masterNow())
-	testerView := getSpoofTesterStatusView()
-	m27TesterView := getSpoofM27TesterStatusView()
 
 	stateMu.RLock()
 	serversCopy := make([]ServerPeer, len(appCfg.Servers))
-	spoofCapMap := make(map[string]SpoofCapabilityReport, len(appCfg.Servers))
 	for i, srv := range appCfg.Servers {
 		srvCopy := srv
-		spoofCapMap[srv.ID] = getSpoofCapabilityReport(srv.ID)
 		tunnelsCopy := make([]TunnelConfig, len(srv.Tunnels))
 		copy(tunnelsCopy, srv.Tunnels)
 		for j := range tunnelsCopy {
@@ -394,7 +389,6 @@ func handleState(w http.ResponseWriter, r *http.Request) {
 					swg.PeerPublicIP = srv.IP
 				}
 				swg.Health = querySpoofWGRuntimeHealth(swg)
-				swg.Tester = testerView
 				tunnelsCopy[j].SpoofWG = swg
 			}
 			if tunnelsCopy[j].ID == 27 {
@@ -403,7 +397,6 @@ func handleState(w http.ResponseWriter, r *http.Request) {
 					sn.PeerPublicIP = srv.IP
 				}
 				sn.Health = querySpoofNativeRuntimeHealth(srv.ID, sn)
-				sn.Tester = m27TesterView
 				tunnelsCopy[j].SpoofNative = sn
 			}
 		}
@@ -425,18 +418,17 @@ func handleState(w http.ResponseWriter, r *http.Request) {
 	}
 
 	payload := struct {
-		AppVersion                  string                           `json:"app_version"`
-		Role                        string                           `json:"role"`
-		NodeID                      string                           `json:"node_id"`
-		ServerTime                  string                           `json:"server_time"`
-		MasterSigningPublicKey      string                           `json:"master_signing_public_key,omitempty"`
-		MasterNoiseStaticPublicKey  string                           `json:"master_noise_static_public_key,omitempty"`
-		MasterSigningKeyFingerprint string                           `json:"master_signing_key_fingerprint,omitempty"`
-		AgentSigningPublicKey       string                           `json:"agent_signing_public_key,omitempty"`
-		AgentNoiseStaticPublicKey   string                           `json:"agent_noise_static_public_key,omitempty"`
-		Servers                     []ServerPeer                     `json:"servers"`
-		SpoofCapabilities           map[string]SpoofCapabilityReport `json:"spoof_capabilities"`
-		Catalogue                   []MethodCatalogueItem            `json:"catalogue"`
+		AppVersion                  string                `json:"app_version"`
+		Role                        string                `json:"role"`
+		NodeID                      string                `json:"node_id"`
+		ServerTime                  string                `json:"server_time"`
+		MasterSigningPublicKey      string                `json:"master_signing_public_key,omitempty"`
+		MasterNoiseStaticPublicKey  string                `json:"master_noise_static_public_key,omitempty"`
+		MasterSigningKeyFingerprint string                `json:"master_signing_key_fingerprint,omitempty"`
+		AgentSigningPublicKey       string                `json:"agent_signing_public_key,omitempty"`
+		AgentNoiseStaticPublicKey   string                `json:"agent_noise_static_public_key,omitempty"`
+		Servers                     []ServerPeer          `json:"servers"`
+		Catalogue                   []MethodCatalogueItem `json:"catalogue"`
 	}{
 		AppVersion:                  AppVersion,
 		Role:                        role,
@@ -448,78 +440,11 @@ func handleState(w http.ResponseWriter, r *http.Request) {
 		AgentSigningPublicKey:       aSignPub,
 		AgentNoiseStaticPublicKey:   aNoisePub,
 		Servers:                     serversCopy,
-		SpoofCapabilities:           spoofCapMap,
 		Catalogue:                   methodCatalogue,
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(payload)
-}
-
-func handleSpoofCapabilityVerify(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	var req struct {
-		ServerID string   `json:"server_id"`
-		SpoofIP  string   `json:"spoof_ip,omitempty"`
-		SpoofIPs []string `json:"spoof_ips,omitempty"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
-		http.Error(w, "invalid JSON", http.StatusBadRequest)
-		return
-	}
-
-	stateMu.RLock()
-	var peerSnapshot *ServerPeer
-	for i := range appCfg.Servers {
-		if appCfg.Servers[i].ID == req.ServerID {
-			cp := appCfg.Servers[i]
-			peerSnapshot = &cp
-			break
-		}
-	}
-	stateMu.RUnlock()
-
-	if peerSnapshot == nil {
-		http.Error(w, "server not found", http.StatusNotFound)
-		return
-	}
-
-	spoofIPStr := strings.TrimSpace(req.SpoofIP)
-	if spoofIPStr == "" && len(req.SpoofIPs) > 0 {
-		spoofIPStr = strings.Join(req.SpoofIPs, ", ")
-	}
-	if spoofIPStr == "" {
-		for _, tc := range peerSnapshot.Tunnels {
-			if tc.ID == 27 && tc.SpoofNative != nil && len(tc.SpoofNative.SpoofIPs) > 0 {
-				spoofIPStr = strings.Join(tc.SpoofNative.SpoofIPs, ", ")
-				break
-			}
-			if tc.ID == 26 && tc.SpoofWG != nil && len(tc.SpoofWG.SpoofIPs) > 0 {
-				spoofIPStr = strings.Join(tc.SpoofWG.SpoofIPs, ", ")
-			}
-		}
-	}
-	if spoofIPStr == "" {
-		spoofIPStr = "172.67.150.10, 1.1.1.1, 9.9.9.9, 8.8.8.8"
-	}
-
-	rep, err := RunBidirectionalSpoofCapabilityVerify(*peerSnapshot, spoofIPStr)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(struct {
-		OK     bool                  `json:"ok"`
-		Report SpoofCapabilityReport `json:"report"`
-	}{
-		OK:     true,
-		Report: rep,
-	})
 }
 
 func handleServers(w http.ResponseWriter, r *http.Request) {
@@ -854,11 +779,10 @@ func handleSpoofWGAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		ServerID  string              `json:"server_id"`
-		Action    string              `json:"action"`
-		Bundle    string              `json:"bundle,omitempty"`
-		SpoofWG   *SpoofWGConfig      `json:"spoof_wg,omitempty"`
-		TesterReq *SpoofTesterRequest `json:"tester_req,omitempty"`
+		ServerID string         `json:"server_id"`
+		Action   string         `json:"action"`
+		Bundle   string         `json:"bundle,omitempty"`
+		SpoofWG  *SpoofWGConfig `json:"spoof_wg,omitempty"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128*1024)).Decode(&req); err != nil {
 		http.Error(w, "invalid JSON", http.StatusBadRequest)
@@ -976,31 +900,6 @@ func handleSpoofWGAction(w http.ResponseWriter, r *http.Request) {
 	case "restart":
 		msg = "Spoof + WireGuard carrier listener restarted"
 
-	case "tester_start":
-		if req.TesterReq == nil {
-			stateMu.Unlock()
-			http.Error(w, "tester_req is required", http.StatusBadRequest)
-			return
-		}
-		tReq := *req.TesterReq
-		if tReq.DstIP == "" {
-			tReq.DstIP = cur.PeerPublicIP
-		}
-		if err := startSpoofTesterProcess(tReq); err != nil {
-			stateMu.Unlock()
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		msg = fmt.Sprintf("Spoof IP Tester started in %s mode (%s)", tReq.Mode, strings.ToUpper(tReq.Protocol))
-
-	case "tester_stop":
-		stopSpoofTesterProcess()
-		msg = "Spoof IP Tester stopped"
-
-	case "tester_clear":
-		clearSpoofTesterStatus()
-		msg = "Spoof IP Tester results cleared"
-
 	default:
 		stateMu.Unlock()
 		http.Error(w, "unknown action", http.StatusBadRequest)
@@ -1008,7 +907,6 @@ func handleSpoofWGAction(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cur.Health = querySpoofWGRuntimeHealth(cur)
-	cur.Tester = getSpoofTesterStatusView()
 	srv.Tunnels[tIdx].SpoofWG = cur
 	peerCopy := *srv
 	_ = saveConfig(configPath(), appCfg)
@@ -1020,19 +918,17 @@ func handleSpoofWGAction(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(struct {
-		OK      bool              `json:"ok"`
-		Message string            `json:"message"`
-		Bundle  string            `json:"bundle,omitempty"`
-		SpoofWG *SpoofWGConfig    `json:"spoof_wg"`
-		Health  SpoofWGHealth     `json:"health"`
-		Tester  SpoofTesterStatus `json:"tester"`
+		OK      bool           `json:"ok"`
+		Message string         `json:"message"`
+		Bundle  string         `json:"bundle,omitempty"`
+		SpoofWG *SpoofWGConfig `json:"spoof_wg"`
+		Health  SpoofWGHealth  `json:"health"`
 	}{
 		OK:      true,
 		Message: msg,
 		Bundle:  bundleOut,
 		SpoofWG: cur,
 		Health:  cur.Health,
-		Tester:  cur.Tester,
 	})
 }
 
@@ -1042,11 +938,10 @@ func handleSpoofNativeAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		ServerID    string              `json:"server_id"`
-		Action      string              `json:"action"`
-		Bundle      string              `json:"bundle,omitempty"`
-		SpoofNative *SpoofNativeConfig  `json:"spoof_native,omitempty"`
-		TesterReq   *SpoofTesterRequest `json:"tester_req,omitempty"`
+		ServerID    string             `json:"server_id"`
+		Action      string             `json:"action"`
+		Bundle      string             `json:"bundle,omitempty"`
+		SpoofNative *SpoofNativeConfig `json:"spoof_native,omitempty"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128*1024)).Decode(&req); err != nil {
 		http.Error(w, "invalid JSON", http.StatusBadRequest)
@@ -1190,31 +1085,6 @@ func handleSpoofNativeAction(w http.ResponseWriter, r *http.Request) {
 		needVerifyProbe = true
 		msg = "Running end-to-end Spoof Pipe verification..."
 
-	case "tester_start":
-		if req.TesterReq == nil {
-			stateMu.Unlock()
-			http.Error(w, "tester_req is required", http.StatusBadRequest)
-			return
-		}
-		tReq := *req.TesterReq
-		if tReq.DstIP == "" {
-			tReq.DstIP = cur.PeerPublicIP
-		}
-		if err := startSpoofM27TesterProcess(tReq); err != nil {
-			stateMu.Unlock()
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		msg = fmt.Sprintf("Method 27 Spoof IP Tester started in %s mode (%s)", tReq.Mode, strings.ToUpper(tReq.Protocol))
-
-	case "tester_stop":
-		stopSpoofM27TesterProcess()
-		msg = "Method 27 Spoof IP Tester stopped"
-
-	case "tester_clear":
-		clearSpoofM27TesterStatus()
-		msg = "Method 27 Spoof IP Tester results cleared"
-
 	default:
 		stateMu.Unlock()
 		http.Error(w, "unknown Method 27 action", http.StatusBadRequest)
@@ -1257,7 +1127,6 @@ func handleSpoofNativeAction(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cur.Health = querySpoofNativeRuntimeHealth(peerCopy.ID, cur)
-	cur.Tester = getSpoofM27TesterStatusView()
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(struct {
@@ -1266,14 +1135,12 @@ func handleSpoofNativeAction(w http.ResponseWriter, r *http.Request) {
 		Bundle      string             `json:"bundle,omitempty"`
 		SpoofNative *SpoofNativeConfig `json:"spoof_native"`
 		Health      SpoofNativeHealth  `json:"health"`
-		Tester      SpoofTesterStatus  `json:"tester"`
 	}{
 		OK:          true,
 		Message:     msg,
 		Bundle:      bundleOut,
 		SpoofNative: cur,
 		Health:      cur.Health,
-		Tester:      cur.Tester,
 	})
 }
 
@@ -1348,7 +1215,6 @@ func handleTunnelsUpdate(w http.ResponseWriter, r *http.Request) {
 					updated.SpoofWG.PeerPublicIP = srv.IP
 				}
 				updated.SpoofWG.Health = querySpoofWGRuntimeHealth(updated.SpoofWG)
-				updated.SpoofWG.Tester = getSpoofTesterStatusView()
 			}
 			if updated.ID == 27 {
 				prevNat := normalizeSpoofNativeConfig(srv.Tunnels[i].SpoofNative)
@@ -1371,7 +1237,6 @@ func handleTunnelsUpdate(w http.ResponseWriter, r *http.Request) {
 					updated.SpoofNative.PeerPublicIP = srv.IP
 				}
 				updated.SpoofNative.Health = querySpoofNativeRuntimeHealth(srv.ID, updated.SpoofNative)
-				updated.SpoofNative.Tester = getSpoofM27TesterStatusView()
 			}
 			if strings.TrimSpace(updated.SpeedLimitMBps) == "" {
 				updated.SpeedLimitMBps = "0"

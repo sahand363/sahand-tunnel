@@ -99,44 +99,6 @@ type GREFRPConfig = {
   diagnostics: GREFRPDiagnostics;
 };
 
-type SpoofDirectionCheck = {
-  supported: boolean;
-  status_badge: string;
-  spoof_ip_tested: string;
-  observed_source_ip?: string;
-  packets_sent: number;
-  packets_received: number;
-  detail: string;
-};
-
-type SpoofCapabilityReport = {
-  tested: boolean;
-  overall_supported: boolean;
-  overall_badge: string;
-  summary: string;
-  master_to_agent: SpoofDirectionCheck;
-  agent_to_master: SpoofDirectionCheck;
-  tested_at?: string;
-};
-
-type SpoofTesterResult = {
-  ip: string;
-  received: number;
-  sent: number;
-  loss_pct: number;
-};
-
-type SpoofTesterStatus = {
-  status: string;
-  mode: string;
-  protocol: string;
-  error?: string;
-  progress: number;
-  passed: SpoofTesterResult[];
-  started?: string;
-  finished?: string;
-};
-
 type SpoofWGHealth = {
   binary_installed: boolean;
   binary_version?: string;
@@ -179,7 +141,6 @@ type SpoofWGConfig = {
   last_error?: string;
   updated_at?: string;
   health: SpoofWGHealth;
-  tester?: SpoofTesterStatus;
 };
 
 type SpoofNativeHealth = {
@@ -239,7 +200,6 @@ type SpoofNativeConfig = {
   last_error?: string;
   updated_at?: string;
   health: SpoofNativeHealth;
-  tester?: SpoofTesterStatus;
 };
 
 type TunnelConfig = {
@@ -410,13 +370,6 @@ function defaultClientSpoofWG(role: Role, peerIP: string): SpoofWGConfig {
       spoof_mode_badge: "FALLBACK ONLY (NO IP SPOOFING)",
       active_path: "DIRECT_CARRIER_FALLBACK",
     },
-    tester: {
-      status: "idle",
-      mode: isLocal ? "sender" : "receiver",
-      protocol: "icmp",
-      progress: 0,
-      passed: [],
-    },
   };
 }
 
@@ -455,13 +408,6 @@ function defaultClientSpoofNative(role: Role, peerIP: string): SpoofNativeConfig
       status_badge: "DISCONNECTED",
       active_adapter: "pure",
       active_path: "NONE",
-    },
-    tester: {
-      status: "idle",
-      mode: isLocal ? "sender" : "receiver",
-      protocol: "icmp",
-      progress: 0,
-      passed: [],
     },
   };
 }
@@ -509,48 +455,17 @@ export default function App() {
   const [greActionBusy, setGreActionBusy] = useState<string | null>(null);
   const [greActionNotice, setGreActionNotice] = useState<string>("");
 
-  // Bidirectional Spoof Capability states (shared on top of Method 26 & Method 27)
-  const [spoofCapabilities, setSpoofCapabilities] = useState<
-    Record<string, SpoofCapabilityReport>
-  >({});
-  const [verifyingSpoofCapID, setVerifyingSpoofCapID] = useState<string | null>(
-    null
-  );
-  const [spoofCapError, setSpoofCapError] = useState<Record<string, string>>({});
-  const [capCustomIPsDraft, setCapCustomIPsDraft] = useState<
-    Record<string, string>
-  >({});
-
   // Method 26 states
   const [spoofActionBusy, setSpoofActionBusy] = useState<string | null>(null);
   const [spoofActionNotice, setSpoofActionNotice] = useState<string>("");
   const [spoofBundleInput, setSpoofBundleInput] = useState<string>("");
   const [copiedBundle, setCopiedBundle] = useState<boolean>(false);
 
-  const [testerMode, setTesterMode] = useState<"receiver" | "sender">("receiver");
-  const [testerProto, setTesterProto] = useState<"icmp" | "tcp">("icmp");
-  const [testerSourcesRaw, setTesterSourcesRaw] = useState<string>(
-    "8.8.8.8, 1.1.1.1, 9.9.9.9, 208.67.222.222"
-  );
-  const [testerDstIP, setTesterDstIP] = useState<string>("");
-  const [testerDstPort, setTesterDstPort] = useState<number>(80);
-  const [testerTimeout, setTesterTimeout] = useState<number>(30);
-  const [testerPacketCount, setTesterPacketCount] = useState<number>(10);
-  const [testerMaxLoss, setTesterMaxLoss] = useState<number>(20);
-
   // Method 27 (Independent Native Spoof Engine) states
   const [m27ActionBusy, setM27ActionBusy] = useState<string | null>(null);
   const [m27ActionNotice, setM27ActionNotice] = useState<string>("");
   const [m27BundleInput, setM27BundleInput] = useState<string>("");
   const [copiedM27Bundle, setCopiedM27Bundle] = useState<boolean>(false);
-  const [m27TesterMode, setM27TesterMode] = useState<"receiver" | "sender">("receiver");
-  const [m27TesterProto, setM27TesterProto] = useState<"icmp" | "tcp">("icmp");
-  const [m27TesterSourcesRaw, setM27TesterSourcesRaw] = useState<string>(
-    "8.8.8.8, 1.1.1.1, 9.9.9.9, 208.67.222.222"
-  );
-  const [m27TesterDstIP, setM27TesterDstIP] = useState<string>("");
-  const [m27TesterDstPort, setM27TesterDstPort] = useState<number>(80);
-
   const [showPortSettings, setShowPortSettings] = useState(false);
   const [portDrafts, setPortDrafts] = useState<PortDraftMap>({});
   const [engine1BasePort, setEngine1BasePort] = useState(28001);
@@ -593,9 +508,6 @@ export default function App() {
       }
       if (data.server_time) {
         setMasterTime(data.server_time);
-      }
-      if (data.spoof_capabilities && typeof data.spoof_capabilities === "object") {
-        setSpoofCapabilities(data.spoof_capabilities);
       }
       const list: ServerPeer[] = Array.isArray(data.servers) ? data.servers : [];
       setServers(list);
@@ -735,64 +647,6 @@ export default function App() {
     }
   }
 
-  async function handleVerifySpoofCapability(
-    serverID: string,
-    rawCandidatesCSV?: string
-  ) {
-    if (verifyingSpoofCapID) return;
-    setVerifyingSpoofCapID(serverID);
-    setSpoofCapError((prev) => {
-      const next = { ...prev };
-      delete next[serverID];
-      return next;
-    });
-
-    const csv =
-      rawCandidatesCSV !== undefined
-        ? rawCandidatesCSV
-        : capCustomIPsDraft[serverID] ||
-          "172.67.150.10, 1.1.1.1, 9.9.9.9, 8.8.8.8";
-    const parsedList = parseSpoofIPsCSV(csv);
-
-    try {
-      const res = await fetch("/api/v1/tunnels/spoof-capability", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          server_id: serverID,
-          spoof_ip: csv,
-          spoof_ips:
-            parsedList.length > 0
-              ? parsedList
-              : ["172.67.150.10", "1.1.1.1", "8.8.8.8"],
-        }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.report) {
-          setSpoofCapabilities((prev) => ({
-            ...prev,
-            [serverID]: data.report,
-          }));
-        }
-        await fetchState();
-      } else {
-        const errText = await res.text();
-        setSpoofCapError((prev) => ({
-          ...prev,
-          [serverID]: errText.trim() || "Verification failed",
-        }));
-      }
-    } catch (e) {
-      setSpoofCapError((prev) => ({
-        ...prev,
-        [serverID]: String(e),
-      }));
-    } finally {
-      setVerifyingSpoofCapID(null);
-    }
-  }
-
   async function handleGREFRPServiceAction(serverID: string, action: string) {
     if (greActionBusy) return;
     setGreActionBusy(action);
@@ -823,10 +677,7 @@ export default function App() {
       | "up"
       | "down"
       | "restart"
-      | "install_binary"
-      | "tester_start"
-      | "tester_stop"
-      | "tester_clear",
+      | "install_binary",
     currentDraft: TunnelConfig
   ) {
     if (spoofActionBusy) return;
@@ -844,28 +695,6 @@ export default function App() {
         }
       : undefined;
 
-    const testerReq =
-      action === "tester_start"
-        ? {
-            action: "start",
-            mode: testerMode,
-            protocol: testerProto,
-            sources: testerSourcesRaw
-              .split(/[\n,]+/)
-              .map((s) => s.trim())
-              .filter(Boolean),
-            dst_ip:
-              testerDstIP.trim() ||
-              effectiveSpoofWG?.peer_public_ip ||
-              selectedServer?.ip ||
-              "",
-            dst_port: testerDstPort || 80,
-            timeout: testerTimeout || 30,
-            packet_count: testerPacketCount || 10,
-            max_loss: testerMaxLoss,
-          }
-        : undefined;
-
     try {
       const res = await fetch("/api/v1/tunnels/spoof-wg", {
         method: "POST",
@@ -875,7 +704,6 @@ export default function App() {
           action,
           bundle: spoofBundleInput,
           spoof_wg: effectiveSpoofWG,
-          tester_req: testerReq,
         }),
       });
       if (res.ok) {
@@ -913,10 +741,7 @@ export default function App() {
       | "down"
       | "restart"
       | "verify_pipe"
-      | "install_binary"
-      | "tester_start"
-      | "tester_stop"
-      | "tester_clear",
+      | "install_binary",
     currentDraft: TunnelConfig
   ) {
     if (m27ActionBusy) return;
@@ -934,28 +759,6 @@ export default function App() {
         }
       : undefined;
 
-    const testerReq =
-      action === "tester_start"
-        ? {
-            action: "start",
-            mode: m27TesterMode,
-            protocol: m27TesterProto,
-            sources: m27TesterSourcesRaw
-              .split(/[\n,]+/)
-              .map((s) => s.trim())
-              .filter(Boolean),
-            dst_ip:
-              m27TesterDstIP.trim() ||
-              effectiveNative?.peer_public_ip ||
-              selectedServer?.ip ||
-              "",
-            dst_port: m27TesterDstPort || 80,
-            timeout: effectiveNative?.timeout_sec || 30,
-            packet_count: effectiveNative?.packet_count || 10,
-            max_loss: effectiveNative?.max_loss_pct ?? 20,
-          }
-        : undefined;
-
     try {
       const res = await fetch("/api/v1/tunnels/spoof-native", {
         method: "POST",
@@ -965,7 +768,6 @@ export default function App() {
           action,
           bundle: m27BundleInput,
           spoof_native: effectiveNative,
-          tester_req: testerReq,
         }),
       });
       if (res.ok) {
@@ -1233,253 +1035,6 @@ export default function App() {
     } finally {
       setSavingTunnelKey(null);
     }
-  }
-
-  // Renders the shared Bidirectional Spoof Capability Verifier box at the top of Method 26 & Method 27
-  function renderSpoofCapabilityPrecheckBox(
-    serverID: string,
-    defaultCandidateCSV: string,
-    onApplyWorkingIPs: (ips: string[]) => void
-  ) {
-    const cap = spoofCapabilities[serverID];
-    const isBusy = verifyingSpoofCapID === serverID;
-    const errMsg = spoofCapError[serverID];
-
-    const customCSVValue =
-      capCustomIPsDraft[serverID] !== undefined
-        ? capCustomIPsDraft[serverID]
-        : defaultCandidateCSV || "172.67.150.10, 1.1.1.1, 9.9.9.9, 8.8.8.8";
-
-    const borderCol = !cap?.tested
-      ? "rgba(56, 189, 248, 0.35)"
-      : cap.overall_supported
-      ? "rgba(16, 185, 129, 0.55)"
-      : "rgba(239, 68, 68, 0.55)";
-
-    const bgCol = !cap?.tested
-      ? "rgba(15, 23, 42, 0.4)"
-      : cap.overall_supported
-      ? "rgba(16, 185, 129, 0.1)"
-      : "rgba(239, 68, 68, 0.1)";
-
-    const discoveredWorkingIPs: string[] = [];
-    if (cap?.tested) {
-      for (const side of [cap.master_to_agent, cap.agent_to_master]) {
-        if (side?.supported && side.observed_source_ip) {
-          for (const ip of parseSpoofIPsCSV(side.observed_source_ip)) {
-            if (!discoveredWorkingIPs.includes(ip)) {
-              discoveredWorkingIPs.push(ip);
-            }
-          }
-        }
-      }
-    }
-
-    return (
-      <div
-        style={{
-          marginBottom: "14px",
-          padding: "12px 14px",
-          borderRadius: "10px",
-          border: `1px solid ${borderCol}`,
-          background: bgCol,
-          display: "flex",
-          flexDirection: "column",
-          gap: "8px",
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            flexWrap: "wrap",
-            gap: "8px",
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: "8px",
-              flexWrap: "wrap",
-            }}
-          >
-            <Shield size={15} />
-            <strong style={{ fontSize: "13px" }}>
-              Pre-Flight Server Spoof Capability Check (Master ↔ Agent)
-            </strong>
-            {cap?.tested && (
-              <span
-                className={`disc-pill ${
-                  cap.overall_supported ? "disc-ok" : "disc-fail"
-                }`}
-              >
-                {cap.overall_supported
-                  ? "✓ BOTH SERVERS SUPPORT SPOOFING"
-                  : `✕ ${cap.overall_badge}`}
-              </span>
-            )}
-          </div>
-
-          <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
-            {discoveredWorkingIPs.length > 0 && (
-              <button
-                type="button"
-                className="next-method-btn"
-                style={{ borderColor: "#10b981", color: "#10b981" }}
-                onClick={() => onApplyWorkingIPs(discoveredWorkingIPs)}
-                title="Copy the verified working Spoof IP(s) into this tunnel's configuration"
-              >
-                <Check size={13} />
-                <span>
-                  Use Working IP ({discoveredWorkingIPs.join(", ")})
-                </span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              className="next-method-btn"
-              disabled={isBusy}
-              onClick={() =>
-                handleVerifySpoofCapability(serverID, customCSVValue)
-              }
-              title="Test your custom candidate IPs (plus auto Same-/24 neighbor IP) using iptables SNAT+ping, tcpdump icmp, and raw ICMP/TCP/UDP"
-            >
-              <Activity size={13} />
-              <span>
-                {isBusy
-                  ? "Testing Both Sides (~4s)..."
-                  : "Verify Spoof Support (Both Sides)"}
-              </span>
-            </button>
-          </div>
-        </div>
-
-        {/* Custom Candidate Spoof IP Input Row */}
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "1fr",
-            gap: "4px",
-            marginTop: "2px",
-          }}
-        >
-          <label
-            style={{
-              fontSize: "10.5px",
-              fontWeight: 700,
-              opacity: 0.78,
-              letterSpacing: "0.04em",
-            }}
-          >
-            CUSTOM CANDIDATE SPOOF IPS TO TEST (CSV — ALSO AUTO-TESTS SAME-/24 SUBNET NEIGHBOR IP)
-          </label>
-          <input
-            value={customCSVValue}
-            onChange={(e) =>
-              setCapCustomIPsDraft((prev) => ({
-                ...prev,
-                [serverID]: e.target.value,
-              }))
-            }
-            placeholder="172.67.150.10, 1.1.1.1, 9.9.9.9, 8.8.8.8"
-            style={{
-              width: "100%",
-              padding: "7px 10px",
-              fontSize: "12.5px",
-              borderRadius: "8px",
-            }}
-          />
-        </div>
-
-        <div style={{ fontSize: "12px", opacity: 0.9 }}>
-          {errMsg ? (
-            <span style={{ color: "#ef4444" }}>
-              Verification error: {errMsg}
-            </span>
-          ) : cap?.tested ? (
-            cap.summary
-          ) : (
-            "Enter any candidate Spoof IPs above and click 'Verify Spoof Support (Both Sides)' to test iptables SNAT + ping + tcpdump ICMP as well as raw ICMP/TCP/UDP packets."
-          )}
-        </div>
-
-        {cap?.tested && (
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))",
-              gap: "8px",
-              marginTop: "2px",
-            }}
-          >
-            <div
-              style={{
-                padding: "8px 10px",
-                borderRadius: "8px",
-                background: "rgba(15, 23, 42, 0.45)",
-                border: "1px solid rgba(148, 163, 184, 0.18)",
-                fontSize: "11.5px",
-              }}
-            >
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  marginBottom: "4px",
-                }}
-              >
-                <strong>1. Master (Iran) → Agent (Foreign)</strong>
-                <span
-                  className={`disc-pill ${
-                    cap.master_to_agent.supported ? "disc-ok" : "disc-fail"
-                  }`}
-                >
-                  {cap.master_to_agent.supported
-                    ? `✓ ${cap.master_to_agent.status_badge}`
-                    : cap.master_to_agent.status_badge}
-                </span>
-              </div>
-              <div style={{ opacity: 0.85 }}>{cap.master_to_agent.detail}</div>
-            </div>
-
-            <div
-              style={{
-                padding: "8px 10px",
-                borderRadius: "8px",
-                background: "rgba(15, 23, 42, 0.45)",
-                border: "1px solid rgba(148, 163, 184, 0.18)",
-                fontSize: "11.5px",
-              }}
-            >
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  marginBottom: "4px",
-                }}
-              >
-                <strong>2. Agent (Foreign) → Master (Iran)</strong>
-                <span
-                  className={`disc-pill ${
-                    cap.agent_to_master.supported ? "disc-ok" : "disc-fail"
-                  }`}
-                >
-                  {cap.agent_to_master.supported
-                    ? `✓ ${cap.agent_to_master.status_badge}`
-                    : cap.agent_to_master.status_badge}
-                </span>
-              </div>
-              <div style={{ opacity: 0.85 }}>{cap.agent_to_master.detail}</div>
-            </div>
-          </div>
-        )}
-      </div>
-    );
   }
 
   const visibleAnalytics = daysUsage.slice(-analyticsRange);
@@ -2535,14 +2090,9 @@ export default function App() {
                         : (swgDraft?.spoof_ips || []).join(", ");
 
                     const liveHealth = tunnel.spoof_wg?.health;
-                    const liveTester = tunnel.spoof_wg?.tester;
 
                     const m27Health = tunnel.spoof_native?.health;
-                    const m27Tester = tunnel.spoof_native?.tester;
 
-                    const srvCap = spoofCapabilities[selectedServer.id];
-                    const isVerifyingCap =
-                      verifyingSpoofCapID === selectedServer.id;
 
                     return (
                       <article
@@ -2672,22 +2222,6 @@ export default function App() {
                               </>
                             )}
 
-                            {(tunnel.id === 26 || tunnel.id === 27) &&
-                              srvCap?.tested && (
-                                <span
-                                  className={`disc-pill ${
-                                    srvCap.overall_supported
-                                      ? "disc-ok"
-                                      : "disc-fail"
-                                  }`}
-                                  title={srvCap.summary}
-                                >
-                                  {srvCap.overall_supported
-                                    ? "✓ SPOOF SUPPORTED"
-                                    : `✕ ${srvCap.overall_badge}`}
-                                </span>
-                              )}
-
                             {disc?.tested_at && (
                               <span
                                 className={`disc-pill ${
@@ -2702,29 +2236,6 @@ export default function App() {
                           </div>
 
                           <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                            {(tunnel.id === 26 || tunnel.id === 27) && (
-                              <button
-                                type="button"
-                                className="next-method-btn"
-                                style={{ padding: "4px 10px", fontSize: "11.5px" }}
-                                disabled={isVerifyingCap}
-                                onClick={() =>
-                                  handleVerifySpoofCapability(
-                                    selectedServer.id,
-                                    capCustomIPsDraft[selectedServer.id] ||
-                                      spoofIPsInputValue ||
-                                      "172.67.150.10, 1.1.1.1, 9.9.9.9, 8.8.8.8"
-                                  )
-                                }
-                                title="Test if both Master and Agent servers allow sending spoofed-source packets"
-                              >
-                                <Shield size={12} />
-                                <span>
-                                  {isVerifyingCap ? "Verifying..." : "Verify Spoof"}
-                                </span>
-                              </button>
-                            )}
-
                             <button
                               type="button"
                               className="next-method-btn"
@@ -3532,19 +3043,6 @@ export default function App() {
 
                         {expanded && tunnel.id === 26 && swgDraft && (
                           <div className="tunnel-settings">
-                            {/* TOP PRE-FLIGHT CAPABILITY CHECK BOX */}
-                            {renderSpoofCapabilityPrecheckBox(
-                              selectedServer.id,
-                              spoofIPsInputValue,
-                              (ips) => {
-                                setSpoofIPsRawDraft((prev) => ({
-                                  ...prev,
-                                  [tunnelKey]: ips.join(", "),
-                                }));
-                                updateSWGDraft({ spoof_ips: ips });
-                              }
-                            )}
-
                             {/* REAL SPOOF VS FALLBACK STATUS BANNER */}
                             <div
                               style={{
@@ -3618,6 +3116,10 @@ export default function App() {
                                 )}
                             </div>
 
+                            <div className="spoof-quickstart">
+                              <strong>Quick start:</strong> 1) Paste working spoof source IPs (found with your spoof tester) into the Spoof Source IPv4 field. 2) Set the peer public IP. 3) Save, then exchange the bundle string between both servers. 4) Install binary and Start. Ports and keys under Advanced can stay at their defaults.
+                            </div>
+
                             {/* SECTION 1: SPOOF PIPE & CARRIER SETTINGS */}
                             <div className="settings-title">
                               <Settings2 size={15} />
@@ -3673,48 +3175,6 @@ export default function App() {
                                     updateSWGDraft({ local_public_ip: e.target.value })
                                   }
                                   placeholder="Auto-detect or enter Iran IPv4"
-                                />
-                              </div>
-
-                              <div className="form-field">
-                                <label>REMOTE LISTEN PORT (DEFAULT 8090)</label>
-                                <input
-                                  type="number"
-                                  disabled={role === "agent"}
-                                  value={swgDraft.spoof_listen_port}
-                                  onChange={(e) =>
-                                    updateSWGDraft({
-                                      spoof_listen_port: Number(e.target.value) || 8090,
-                                    })
-                                  }
-                                />
-                              </div>
-
-                              <div className="form-field">
-                                <label>LOCAL RECV / CLIENT PORT (DEFAULT 5001)</label>
-                                <input
-                                  type="number"
-                                  disabled={role === "agent"}
-                                  value={swgDraft.recv_port}
-                                  onChange={(e) =>
-                                    updateSWGDraft({
-                                      recv_port: Number(e.target.value) || 5001,
-                                    })
-                                  }
-                                />
-                              </div>
-
-                              <div className="form-field">
-                                <label>OUTGOING SPOOF PORT (DEFAULT 443)</label>
-                                <input
-                                  type="number"
-                                  disabled={role === "agent"}
-                                  value={swgDraft.spoof_port}
-                                  onChange={(e) =>
-                                    updateSWGDraft({
-                                      spoof_port: Number(e.target.value) || 443,
-                                    })
-                                  }
                                 />
                               </div>
 
@@ -3776,6 +3236,53 @@ export default function App() {
                               </div>
                             </div>
 
+                            <details className="advanced-settings">
+                              <summary>Advanced settings (defaults work for most setups)</summary>
+                              <div className="settings-grid">
+                                <div className="form-field">
+                                  <label>REMOTE LISTEN PORT (DEFAULT 8090)</label>
+                                  <input
+                                    type="number"
+                                    disabled={role === "agent"}
+                                    value={swgDraft.spoof_listen_port}
+                                    onChange={(e) =>
+                                      updateSWGDraft({
+                                        spoof_listen_port: Number(e.target.value) || 8090,
+                                      })
+                                    }
+                                  />
+                                </div>
+
+                                <div className="form-field">
+                                  <label>LOCAL RECV / CLIENT PORT (DEFAULT 5001)</label>
+                                  <input
+                                    type="number"
+                                    disabled={role === "agent"}
+                                    value={swgDraft.recv_port}
+                                    onChange={(e) =>
+                                      updateSWGDraft({
+                                        recv_port: Number(e.target.value) || 5001,
+                                      })
+                                    }
+                                  />
+                                </div>
+
+                                <div className="form-field">
+                                  <label>OUTGOING SPOOF PORT (DEFAULT 443)</label>
+                                  <input
+                                    type="number"
+                                    disabled={role === "agent"}
+                                    value={swgDraft.spoof_port}
+                                    onChange={(e) =>
+                                      updateSWGDraft({
+                                        spoof_port: Number(e.target.value) || 443,
+                                      })
+                                    }
+                                  />
+                                </div>
+                              </div>
+                            </details>
+
                             {/* SECTION 2: WIREGUARD OVERLAY & PORT FORWARDING SETTINGS */}
                             <div className="settings-title" style={{ marginTop: "18px" }}>
                               <Shield size={15} />
@@ -3783,86 +3290,6 @@ export default function App() {
                             </div>
 
                             <div className="settings-grid">
-                              <div className="form-field">
-                                <label>LOCAL WIREGUARD IP (/24)</label>
-                                <input
-                                  disabled={role === "agent"}
-                                  value={swgDraft.wg_local_ip}
-                                  onChange={(e) =>
-                                    updateSWGDraft({ wg_local_ip: e.target.value })
-                                  }
-                                  placeholder="10.20.0.1"
-                                />
-                              </div>
-
-                              <div className="form-field">
-                                <label>PEER WIREGUARD IP (/32)</label>
-                                <input
-                                  disabled={role === "agent"}
-                                  value={swgDraft.wg_peer_ip}
-                                  onChange={(e) =>
-                                    updateSWGDraft({ wg_peer_ip: e.target.value })
-                                  }
-                                  placeholder="10.20.0.2"
-                                />
-                              </div>
-
-                              <div className="form-field">
-                                <label>LOCAL CORE UDP PORT (DEFAULT 5000)</label>
-                                <input
-                                  type="number"
-                                  disabled={role === "agent"}
-                                  value={swgDraft.core_port}
-                                  onChange={(e) =>
-                                    updateSWGDraft({
-                                      core_port: Number(e.target.value) || 5000,
-                                    })
-                                  }
-                                />
-                              </div>
-
-                              <div className="form-field">
-                                <label>FOREIGN WG LISTEN PORT (DEFAULT 51820)</label>
-                                <input
-                                  type="number"
-                                  disabled={role === "agent"}
-                                  value={swgDraft.wg_listen}
-                                  onChange={(e) =>
-                                    updateSWGDraft({
-                                      wg_listen: Number(e.target.value) || 51820,
-                                    })
-                                  }
-                                />
-                              </div>
-
-                              <div className="form-field">
-                                <label>WIREGUARD MTU (DEFAULT 1280)</label>
-                                <input
-                                  type="number"
-                                  disabled={role === "agent"}
-                                  value={swgDraft.wg_mtu || 1280}
-                                  onChange={(e) =>
-                                    updateSWGDraft({
-                                      wg_mtu: Number(e.target.value) || 1280,
-                                    })
-                                  }
-                                />
-                              </div>
-
-                              <div className="form-field">
-                                <label>SAHAND CARRIER PORT (ENGINE 1)</label>
-                                <input
-                                  type="number"
-                                  disabled={role === "agent"}
-                                  value={draft.listen_port}
-                                  onChange={(e) =>
-                                    updateDraftTunnel(selectedServer.id, {
-                                      ...draft,
-                                      listen_port: Number(e.target.value) || 28026,
-                                    })
-                                  }
-                                />
-                              </div>
 
                               <div className="form-field">
                                 <label>FORWARDING PORTS (CSV — ENGINE 2)</label>
@@ -3893,26 +3320,113 @@ export default function App() {
                                 />
                               </div>
 
-                              <div className="form-field">
-                                <label>THIS SERVER'S WG PUBLIC KEY</label>
-                                <input
-                                  readOnly
-                                  value={swgDraft.wg_pub_key || "Generated automatically"}
-                                />
-                              </div>
-
-                              <div className="form-field">
-                                <label>PEER WG PUBLIC KEY</label>
-                                <input
-                                  disabled={role === "agent"}
-                                  value={swgDraft.wg_peer_pub || ""}
-                                  onChange={(e) =>
-                                    updateSWGDraft({ wg_peer_pub: e.target.value })
-                                  }
-                                  placeholder="Auto-filled via Bundle"
-                                />
-                              </div>
                             </div>
+
+                            <details className="advanced-settings">
+                              <summary>Advanced settings (defaults work for most setups)</summary>
+                              <div className="settings-grid">
+                                <div className="form-field">
+                                  <label>LOCAL WIREGUARD IP (/24)</label>
+                                  <input
+                                    disabled={role === "agent"}
+                                    value={swgDraft.wg_local_ip}
+                                    onChange={(e) =>
+                                      updateSWGDraft({ wg_local_ip: e.target.value })
+                                    }
+                                    placeholder="10.20.0.1"
+                                  />
+                                </div>
+
+                                <div className="form-field">
+                                  <label>PEER WIREGUARD IP (/32)</label>
+                                  <input
+                                    disabled={role === "agent"}
+                                    value={swgDraft.wg_peer_ip}
+                                    onChange={(e) =>
+                                      updateSWGDraft({ wg_peer_ip: e.target.value })
+                                    }
+                                    placeholder="10.20.0.2"
+                                  />
+                                </div>
+
+                                <div className="form-field">
+                                  <label>LOCAL CORE UDP PORT (DEFAULT 5000)</label>
+                                  <input
+                                    type="number"
+                                    disabled={role === "agent"}
+                                    value={swgDraft.core_port}
+                                    onChange={(e) =>
+                                      updateSWGDraft({
+                                        core_port: Number(e.target.value) || 5000,
+                                      })
+                                    }
+                                  />
+                                </div>
+
+                                <div className="form-field">
+                                  <label>FOREIGN WG LISTEN PORT (DEFAULT 51820)</label>
+                                  <input
+                                    type="number"
+                                    disabled={role === "agent"}
+                                    value={swgDraft.wg_listen}
+                                    onChange={(e) =>
+                                      updateSWGDraft({
+                                        wg_listen: Number(e.target.value) || 51820,
+                                      })
+                                    }
+                                  />
+                                </div>
+
+                                <div className="form-field">
+                                  <label>WIREGUARD MTU (DEFAULT 1280)</label>
+                                  <input
+                                    type="number"
+                                    disabled={role === "agent"}
+                                    value={swgDraft.wg_mtu || 1280}
+                                    onChange={(e) =>
+                                      updateSWGDraft({
+                                        wg_mtu: Number(e.target.value) || 1280,
+                                      })
+                                    }
+                                  />
+                                </div>
+
+                                <div className="form-field">
+                                  <label>SAHAND CARRIER PORT (ENGINE 1)</label>
+                                  <input
+                                    type="number"
+                                    disabled={role === "agent"}
+                                    value={draft.listen_port}
+                                    onChange={(e) =>
+                                      updateDraftTunnel(selectedServer.id, {
+                                        ...draft,
+                                        listen_port: Number(e.target.value) || 28026,
+                                      })
+                                    }
+                                  />
+                                </div>
+
+                                <div className="form-field">
+                                  <label>THIS SERVER'S WG PUBLIC KEY</label>
+                                  <input
+                                    readOnly
+                                    value={swgDraft.wg_pub_key || "Generated automatically"}
+                                  />
+                                </div>
+
+                                <div className="form-field">
+                                  <label>PEER WG PUBLIC KEY</label>
+                                  <input
+                                    disabled={role === "agent"}
+                                    value={swgDraft.wg_peer_pub || ""}
+                                    onChange={(e) =>
+                                      updateSWGDraft({ wg_peer_pub: e.target.value })
+                                    }
+                                    placeholder="Auto-filled via Bundle"
+                                  />
+                                </div>
+                              </div>
+                            </details>
 
                             {/* SECTION 3: ONE-STRING BUNDLE EXCHANGE (spf1_...) */}
                             <div className="settings-title" style={{ marginTop: "18px" }}>
@@ -4212,275 +3726,6 @@ export default function App() {
                               </div>
                             </div>
 
-                            {/* SECTION 5: SPOOF IP TESTER */}
-                            <div
-                              style={{
-                                marginTop: "18px",
-                                padding: "12px 14px",
-                                borderRadius: "10px",
-                                border: "1px solid rgba(148, 163, 184, 0.22)",
-                              }}
-                            >
-                              <div
-                                style={{
-                                  display: "flex",
-                                  justifyContent: "space-between",
-                                  alignItems: "center",
-                                  flexWrap: "wrap",
-                                  gap: "8px",
-                                  marginBottom: "10px",
-                                }}
-                              >
-                                <span style={{ fontWeight: 700, fontSize: "13px" }}>
-                                  5. Spoof IP Tester (Find Whitelisted Source IPs That Cross the Firewall)
-                                </span>
-                                <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
-                                  <button
-                                    type="button"
-                                    className="next-method-btn"
-                                    disabled={
-                                      spoofActionBusy !== null ||
-                                      liveTester?.status === "running"
-                                    }
-                                    onClick={() =>
-                                      handleSpoofWGAction(
-                                        selectedServer.id,
-                                        "tester_start",
-                                        draft
-                                      )
-                                    }
-                                  >
-                                    <Play size={12} />
-                                    <span>
-                                      {liveTester?.status === "running"
-                                        ? `Running (${liveTester.progress || 0}%)...`
-                                        : "Start Tester"}
-                                    </span>
-                                  </button>
-
-                                  {liveTester?.status === "running" && (
-                                    <button
-                                      type="button"
-                                      className="next-method-btn"
-                                      disabled={spoofActionBusy !== null}
-                                      onClick={() =>
-                                        handleSpoofWGAction(
-                                          selectedServer.id,
-                                          "tester_stop",
-                                          draft
-                                        )
-                                      }
-                                    >
-                                      <Pause size={12} />
-                                      <span>Stop Tester</span>
-                                    </button>
-                                  )}
-
-                                  {liveTester?.passed &&
-                                    liveTester.passed.length > 0 && (
-                                      <button
-                                        type="button"
-                                        className="next-method-btn"
-                                        style={{
-                                          borderColor: "#10b981",
-                                          color: "#10b981",
-                                        }}
-                                        onClick={() => {
-                                          const ips = liveTester.passed.map(
-                                            (p) => p.ip
-                                          );
-                                          setSpoofIPsRawDraft((prev) => ({
-                                            ...prev,
-                                            [tunnelKey]: ips.join(", "),
-                                          }));
-                                          updateSWGDraft({ spoof_ips: ips });
-                                        }}
-                                      >
-                                        <Check size={12} />
-                                        <span>
-                                          Use {liveTester.passed.length} Passing IP(s)
-                                        </span>
-                                      </button>
-                                    )}
-                                </div>
-                              </div>
-
-                              <div className="settings-grid">
-                                <div className="form-field">
-                                  <label>TESTER MODE</label>
-                                  <select
-                                    className="server-select"
-                                    value={testerMode}
-                                    onChange={(e) =>
-                                      setTesterMode(
-                                        e.target.value as "receiver" | "sender"
-                                      )
-                                    }
-                                    style={{ width: "100%", padding: "10px 12px" }}
-                                  >
-                                    <option value="receiver">
-                                      Receiver (Run First on Receiving Server)
-                                    </option>
-                                    <option value="sender">
-                                      Sender (Run Second on Sending Server)
-                                    </option>
-                                  </select>
-                                </div>
-
-                                <div className="form-field">
-                                  <label>PROBE PROTOCOL</label>
-                                  <select
-                                    className="server-select"
-                                    value={testerProto}
-                                    onChange={(e) =>
-                                      setTesterProto(
-                                        e.target.value as "icmp" | "tcp"
-                                      )
-                                    }
-                                    style={{ width: "100%", padding: "10px 12px" }}
-                                  >
-                                    <option value="icmp">ICMP</option>
-                                    <option value="tcp">TCP</option>
-                                  </select>
-                                </div>
-
-                                {testerMode === "sender" && (
-                                  <>
-                                    <div className="form-field">
-                                      <label>RECEIVER SERVER PUBLIC IPV4</label>
-                                      <input
-                                        value={
-                                          testerDstIP ||
-                                          swgDraft.peer_public_ip ||
-                                          selectedServer.ip
-                                        }
-                                        onChange={(e) =>
-                                          setTesterDstIP(e.target.value)
-                                        }
-                                        placeholder={selectedServer.ip}
-                                      />
-                                    </div>
-
-                                    <div className="form-field">
-                                      <label>DESTINATION PORT (TCP MODE)</label>
-                                      <input
-                                        type="number"
-                                        value={testerDstPort}
-                                        onChange={(e) =>
-                                          setTesterDstPort(
-                                            Number(e.target.value) || 80
-                                          )
-                                        }
-                                      />
-                                    </div>
-                                  </>
-                                )}
-
-                                <div className="form-field">
-                                  <label>TIMEOUT (SEC) / PACKETS PER IP / MAX LOSS %</label>
-                                  <div style={{ display: "flex", gap: "6px" }}>
-                                    <input
-                                      type="number"
-                                      value={testerTimeout}
-                                      title="Receiver Timeout (seconds)"
-                                      onChange={(e) =>
-                                        setTesterTimeout(
-                                          Number(e.target.value) || 30
-                                        )
-                                      }
-                                    />
-                                    <input
-                                      type="number"
-                                      value={testerPacketCount}
-                                      title="Packets per source IP"
-                                      onChange={(e) =>
-                                        setTesterPacketCount(
-                                          Number(e.target.value) || 10
-                                        )
-                                      }
-                                    />
-                                    <input
-                                      type="number"
-                                      value={testerMaxLoss}
-                                      title="Max accepted packet loss %"
-                                      onChange={(e) =>
-                                        setTesterMaxLoss(
-                                          Number(e.target.value) || 0
-                                        )
-                                      }
-                                    />
-                                  </div>
-                                </div>
-
-                                <div className="form-field" style={{ gridColumn: "1 / -1" }}>
-                                  <label>
-                                    SOURCE IPS / RANGES / CIDRS TO TEST (COMMA OR NEWLINE SEPARATED)
-                                  </label>
-                                  <input
-                                    value={testerSourcesRaw}
-                                    onChange={(e) =>
-                                      setTesterSourcesRaw(e.target.value)
-                                    }
-                                    placeholder="8.8.8.8, 1.1.1.1, 9.9.9.9, 198.51.100.0/24"
-                                  />
-                                </div>
-                              </div>
-
-                              {liveTester && liveTester.status !== "idle" && (
-                                <div
-                                  style={{
-                                    marginTop: "10px",
-                                    fontSize: "12px",
-                                    display: "flex",
-                                    flexDirection: "column",
-                                    gap: "6px",
-                                  }}
-                                >
-                                  <div>
-                                    <span>
-                                      Tester Status:{" "}
-                                      <strong>
-                                        {liveTester.status.toUpperCase()}
-                                      </strong>{" "}
-                                      ({liveTester.mode} /{" "}
-                                      {liveTester.protocol?.toUpperCase()})
-                                    </span>
-                                    {liveTester.error && (
-                                      <span
-                                        style={{
-                                          color: "#ef4444",
-                                          marginLeft: "8px",
-                                        }}
-                                      >
-                                        — {liveTester.error}
-                                      </span>
-                                    )}
-                                  </div>
-
-                                  {liveTester.passed &&
-                                    liveTester.passed.length > 0 && (
-                                      <div
-                                        style={{
-                                          display: "flex",
-                                          flexWrap: "wrap",
-                                          gap: "6px",
-                                        }}
-                                      >
-                                        {liveTester.passed.map((item, idx) => (
-                                          <span
-                                            key={idx}
-                                            className="disc-pill disc-ok"
-                                          >
-                                            {item.ip} ({item.received}/
-                                            {item.sent} • {item.loss_pct}% loss)
-                                          </span>
-                                        ))}
-                                      </div>
-                                    )}
-                                </div>
-                              )}
-                            </div>
-
                             {errBanner && (
                               <div className="form-error-banner" style={{ marginTop: "10px" }}>
                                 {errBanner}
@@ -4520,19 +3765,6 @@ export default function App() {
                            ========================================================== */}
                         {expanded && tunnel.id === 27 && snDraft && (
                           <div className="tunnel-settings">
-                            {/* TOP PRE-FLIGHT CAPABILITY CHECK BOX */}
-                            {renderSpoofCapabilityPrecheckBox(
-                              selectedServer.id,
-                              spoofIPsInputValue,
-                              (ips) => {
-                                setSpoofIPsRawDraft((prev) => ({
-                                  ...prev,
-                                  [tunnelKey]: ips.join(", "),
-                                }));
-                                updateSNDraft({ spoof_ips: ips });
-                              }
-                            )}
-
                             {/* STATUS & STRICT MODE BANNER */}
                             <div
                               style={{
@@ -4626,6 +3858,10 @@ export default function App() {
                                   Noise below.
                                 </div>
                               )}
+                            </div>
+
+                            <div className="spoof-quickstart">
+                              <strong>Quick start:</strong> 1) Paste working spoof source IPs (found with your spoof tester) into the Spoof Source IPv4 field. 2) Set the peer public IP. 3) Save, then exchange the bundle string between both servers. 4) Install binary and Start. Ports and keys under Advanced can stay at their defaults.
                             </div>
 
                             {/* SECTION 1: PROTOCOL / SECURITY ADAPTER SELECTOR & SPOOF CORE */}
@@ -4750,107 +3986,9 @@ export default function App() {
                                 </select>
                               </div>
 
-                              <div className="form-field">
-                                <label>REMOTE LISTEN PORT (DEFAULT 8091)</label>
-                                <input
-                                  type="number"
-                                  disabled={role === "agent"}
-                                  value={snDraft.spoof_listen_port}
-                                  onChange={(e) =>
-                                    updateSNDraft({
-                                      spoof_listen_port: Number(e.target.value) || 8091,
-                                    })
-                                  }
-                                />
-                              </div>
-
-                              <div className="form-field">
-                                <label>LOCAL RECV / CLIENT PORT (DEFAULT 5011)</label>
-                                <input
-                                  type="number"
-                                  disabled={role === "agent"}
-                                  value={snDraft.recv_port}
-                                  onChange={(e) =>
-                                    updateSNDraft({
-                                      recv_port: Number(e.target.value) || 5011,
-                                    })
-                                  }
-                                />
-                              </div>
-
-                              <div className="form-field">
-                                <label>OUTGOING SPOOF PORT (DEFAULT 443)</label>
-                                <input
-                                  type="number"
-                                  disabled={role === "agent"}
-                                  value={snDraft.spoof_port}
-                                  onChange={(e) =>
-                                    updateSNDraft({
-                                      spoof_port: Number(e.target.value) || 443,
-                                    })
-                                  }
-                                />
-                              </div>
-
-                              <div className="form-field">
-                                <label>LOCAL CORE UDP PORT (DEFAULT 5010)</label>
-                                <input
-                                  type="number"
-                                  disabled={role === "agent"}
-                                  value={snDraft.core_port}
-                                  onChange={(e) =>
-                                    updateSNDraft({
-                                      core_port: Number(e.target.value) || 5010,
-                                    })
-                                  }
-                                />
-                              </div>
-
-                              <div className="form-field">
-                                <label>REMOTE ADAPTER UDP PORT (DEFAULT 51827)</label>
-                                <input
-                                  type="number"
-                                  disabled={role === "agent"}
-                                  value={snDraft.adapter_port}
-                                  onChange={(e) =>
-                                    updateSNDraft({
-                                      adapter_port: Number(e.target.value) || 51827,
-                                    })
-                                  }
-                                />
-                              </div>
-
-                              <div className="form-field">
-                                <label>MTU / KEEPALIVE (SEC)</label>
-                                <div style={{ display: "flex", gap: "6px" }}>
-                                  <input
-                                    type="number"
-                                    disabled={role === "agent"}
-                                    value={snDraft.mtu || 1280}
-                                    title="MTU"
-                                    onChange={(e) =>
-                                      updateSNDraft({
-                                        mtu: Number(e.target.value) || 1280,
-                                      })
-                                    }
-                                  />
-                                  <input
-                                    type="number"
-                                    disabled={role === "agent"}
-                                    value={snDraft.keepalive_sec || 25}
-                                    title="Keepalive Seconds"
-                                    onChange={(e) =>
-                                      updateSNDraft({
-                                        keepalive_sec: Number(e.target.value) || 25,
-                                      })
-                                    }
-                                  />
-                                </div>
-                              </div>
-
                               <div className="form-field" style={{ gridColumn: "1 / -1" }}>
                                 <label>
-                                  CANDIDATE / WORKING SPOOF SOURCE IPV4 ADDRESSES (CSV — ROUND-ROBIN WHEN MULTIPLE)
+                                  SPOOF SOURCE IPV4 ADDRESSES (CSV — ROUND-ROBIN WHEN MULTIPLE)
                                 </label>
                                 <input
                                   disabled={role === "agent"}
@@ -4865,10 +4003,113 @@ export default function App() {
                                       spoof_ips: parseSpoofIPsCSV(raw),
                                     });
                                   }}
-                                  placeholder="Enter verified Spoof IPs (e.g. 8.8.8.8, 1.1.1.1) or run the Tester below"
+                                  placeholder="Spoof source IPs from your spoof tester (e.g. 8.8.8.8, 1.1.1.1)"
                                 />
                               </div>
                             </div>
+
+                            <details className="advanced-settings">
+                              <summary>Advanced settings (defaults work for most setups)</summary>
+                              <div className="settings-grid">
+                                <div className="form-field">
+                                  <label>REMOTE LISTEN PORT (DEFAULT 8091)</label>
+                                  <input
+                                    type="number"
+                                    disabled={role === "agent"}
+                                    value={snDraft.spoof_listen_port}
+                                    onChange={(e) =>
+                                      updateSNDraft({
+                                        spoof_listen_port: Number(e.target.value) || 8091,
+                                      })
+                                    }
+                                  />
+                                </div>
+
+                                <div className="form-field">
+                                  <label>LOCAL RECV / CLIENT PORT (DEFAULT 5011)</label>
+                                  <input
+                                    type="number"
+                                    disabled={role === "agent"}
+                                    value={snDraft.recv_port}
+                                    onChange={(e) =>
+                                      updateSNDraft({
+                                        recv_port: Number(e.target.value) || 5011,
+                                      })
+                                    }
+                                  />
+                                </div>
+
+                                <div className="form-field">
+                                  <label>OUTGOING SPOOF PORT (DEFAULT 443)</label>
+                                  <input
+                                    type="number"
+                                    disabled={role === "agent"}
+                                    value={snDraft.spoof_port}
+                                    onChange={(e) =>
+                                      updateSNDraft({
+                                        spoof_port: Number(e.target.value) || 443,
+                                      })
+                                    }
+                                  />
+                                </div>
+
+                                <div className="form-field">
+                                  <label>LOCAL CORE UDP PORT (DEFAULT 5010)</label>
+                                  <input
+                                    type="number"
+                                    disabled={role === "agent"}
+                                    value={snDraft.core_port}
+                                    onChange={(e) =>
+                                      updateSNDraft({
+                                        core_port: Number(e.target.value) || 5010,
+                                      })
+                                    }
+                                  />
+                                </div>
+
+                                <div className="form-field">
+                                  <label>REMOTE ADAPTER UDP PORT (DEFAULT 51827)</label>
+                                  <input
+                                    type="number"
+                                    disabled={role === "agent"}
+                                    value={snDraft.adapter_port}
+                                    onChange={(e) =>
+                                      updateSNDraft({
+                                        adapter_port: Number(e.target.value) || 51827,
+                                      })
+                                    }
+                                  />
+                                </div>
+
+                                <div className="form-field">
+                                  <label>MTU / KEEPALIVE (SEC)</label>
+                                  <div style={{ display: "flex", gap: "6px" }}>
+                                    <input
+                                      type="number"
+                                      disabled={role === "agent"}
+                                      value={snDraft.mtu || 1280}
+                                      title="MTU"
+                                      onChange={(e) =>
+                                        updateSNDraft({
+                                          mtu: Number(e.target.value) || 1280,
+                                        })
+                                      }
+                                    />
+                                    <input
+                                      type="number"
+                                      disabled={role === "agent"}
+                                      value={snDraft.keepalive_sec || 25}
+                                      title="Keepalive Seconds"
+                                      onChange={(e) =>
+                                        updateSNDraft({
+                                          keepalive_sec: Number(e.target.value) || 25,
+                                        })
+                                      }
+                                    />
+                                  </div>
+                                </div>
+                              </div>
+                            </details>
 
                             {/* SECTION 2: MODE-SPECIFIC ADAPTER & FORWARDING FIELDS */}
                             <div className="settings-title" style={{ marginTop: "18px" }}>
@@ -4879,20 +4120,6 @@ export default function App() {
                             </div>
 
                             <div className="settings-grid">
-                              <div className="form-field">
-                                <label>ENGINE 1 ADAPTER PORT (DEFAULT 28027)</label>
-                                <input
-                                  type="number"
-                                  disabled={role === "agent"}
-                                  value={draft.listen_port}
-                                  onChange={(e) =>
-                                    updateDraftTunnel(selectedServer.id, {
-                                      ...draft,
-                                      listen_port: Number(e.target.value) || 28027,
-                                    })
-                                  }
-                                />
-                              </div>
 
                               <div className="form-field">
                                 <label>FORWARDING PORTS (CSV — ENGINE 2)</label>
@@ -5006,6 +4233,26 @@ export default function App() {
                                 </>
                               )}
                             </div>
+
+                            <details className="advanced-settings">
+                              <summary>Advanced settings (defaults work for most setups)</summary>
+                              <div className="settings-grid">
+                                <div className="form-field">
+                                  <label>ENGINE 1 ADAPTER PORT (DEFAULT 28027)</label>
+                                  <input
+                                    type="number"
+                                    disabled={role === "agent"}
+                                    value={draft.listen_port}
+                                    onChange={(e) =>
+                                      updateDraftTunnel(selectedServer.id, {
+                                        ...draft,
+                                        listen_port: Number(e.target.value) || 28027,
+                                      })
+                                    }
+                                  />
+                                </div>
+                              </div>
+                            </details>
 
                             {/* SECTION 3: INDEPENDENT METHOD 27 BUNDLE (m27spf1_...) */}
                             <div className="settings-title" style={{ marginTop: "18px" }}>
@@ -5292,270 +4539,6 @@ export default function App() {
                                   <strong>{m27Health?.active_path || "NONE"}</strong>
                                 </div>
                               </div>
-                            </div>
-
-                            {/* SECTION 5: INDEPENDENT METHOD 27 SPOOF IP TESTER */}
-                            <div
-                              style={{
-                                marginTop: "18px",
-                                padding: "12px 14px",
-                                borderRadius: "10px",
-                                border: "1px solid rgba(148, 163, 184, 0.22)",
-                              }}
-                            >
-                              <div
-                                style={{
-                                  display: "flex",
-                                  justifyContent: "space-between",
-                                  alignItems: "center",
-                                  flexWrap: "wrap",
-                                  gap: "8px",
-                                  marginBottom: "10px",
-                                }}
-                              >
-                                <span style={{ fontWeight: 700, fontSize: "13px" }}>
-                                  5. Method 27 Candidate Spoof IP Tester (/etc/spoof-m27)
-                                </span>
-                                <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
-                                  <button
-                                    type="button"
-                                    className="next-method-btn"
-                                    disabled={
-                                      m27ActionBusy !== null ||
-                                      m27Tester?.status === "running"
-                                    }
-                                    onClick={() =>
-                                      handleSpoofNativeAction(
-                                        selectedServer.id,
-                                        "tester_start",
-                                        draft
-                                      )
-                                    }
-                                  >
-                                    <Play size={12} />
-                                    <span>
-                                      {m27Tester?.status === "running"
-                                        ? `Testing (${m27Tester.progress || 0}%)...`
-                                        : "Start IP Tester"}
-                                    </span>
-                                  </button>
-
-                                  {m27Tester?.status === "running" && (
-                                    <button
-                                      type="button"
-                                      className="next-method-btn"
-                                      disabled={m27ActionBusy !== null}
-                                      onClick={() =>
-                                        handleSpoofNativeAction(
-                                          selectedServer.id,
-                                          "tester_stop",
-                                          draft
-                                        )
-                                      }
-                                    >
-                                      <Pause size={12} />
-                                      <span>Stop</span>
-                                    </button>
-                                  )}
-
-                                  {m27Tester?.passed &&
-                                    m27Tester.passed.length > 0 && (
-                                      <button
-                                        type="button"
-                                        className="next-method-btn"
-                                        style={{
-                                          borderColor: "#10b981",
-                                          color: "#10b981",
-                                        }}
-                                        onClick={() => {
-                                          const ips = m27Tester.passed.map(
-                                            (p) => p.ip
-                                          );
-                                          setSpoofIPsRawDraft((prev) => ({
-                                            ...prev,
-                                            [tunnelKey]: ips.join(", "),
-                                          }));
-                                          updateSNDraft({ spoof_ips: ips });
-                                        }}
-                                      >
-                                        <Check size={12} />
-                                        <span>
-                                          Select {m27Tester.passed.length} Working IP(s)
-                                        </span>
-                                      </button>
-                                    )}
-                                </div>
-                              </div>
-
-                              <div className="settings-grid">
-                                <div className="form-field">
-                                  <label>TESTER ROLE</label>
-                                  <select
-                                    className="server-select"
-                                    value={m27TesterMode}
-                                    onChange={(e) =>
-                                      setM27TesterMode(
-                                        e.target.value as "receiver" | "sender"
-                                      )
-                                    }
-                                    style={{ width: "100%", padding: "10px 12px" }}
-                                  >
-                                    <option value="receiver">
-                                      Receiver (Start First on Receiving Node)
-                                    </option>
-                                    <option value="sender">
-                                      Sender (Start Second on Sending Node)
-                                    </option>
-                                  </select>
-                                </div>
-
-                                <div className="form-field">
-                                  <label>TEST CARRIER</label>
-                                  <select
-                                    className="server-select"
-                                    value={m27TesterProto}
-                                    onChange={(e) =>
-                                      setM27TesterProto(
-                                        e.target.value as "icmp" | "tcp"
-                                      )
-                                    }
-                                    style={{ width: "100%", padding: "10px 12px" }}
-                                  >
-                                    <option value="icmp">ICMP</option>
-                                    <option value="tcp">TCP</option>
-                                  </select>
-                                </div>
-
-                                {m27TesterMode === "sender" && (
-                                  <>
-                                    <div className="form-field">
-                                      <label>RECEIVER PUBLIC IPV4</label>
-                                      <input
-                                        value={
-                                          m27TesterDstIP ||
-                                          snDraft.peer_public_ip ||
-                                          selectedServer.ip
-                                        }
-                                        onChange={(e) =>
-                                          setM27TesterDstIP(e.target.value)
-                                        }
-                                        placeholder={selectedServer.ip}
-                                      />
-                                    </div>
-
-                                    <div className="form-field">
-                                      <label>DESTINATION PORT (TCP)</label>
-                                      <input
-                                        type="number"
-                                        value={m27TesterDstPort}
-                                        onChange={(e) =>
-                                          setM27TesterDstPort(
-                                            Number(e.target.value) || 80
-                                          )
-                                        }
-                                      />
-                                    </div>
-                                  </>
-                                )}
-
-                                <div className="form-field">
-                                  <label>TIMEOUT (SEC) / PACKET COUNT / MAX LOSS %</label>
-                                  <div style={{ display: "flex", gap: "6px" }}>
-                                    <input
-                                      type="number"
-                                      value={snDraft.timeout_sec || 30}
-                                      onChange={(e) =>
-                                        updateSNDraft({
-                                          timeout_sec: Number(e.target.value) || 30,
-                                        })
-                                      }
-                                    />
-                                    <input
-                                      type="number"
-                                      value={snDraft.packet_count || 10}
-                                      onChange={(e) =>
-                                        updateSNDraft({
-                                          packet_count: Number(e.target.value) || 10,
-                                        })
-                                      }
-                                    />
-                                    <input
-                                      type="number"
-                                      value={snDraft.max_loss_pct ?? 20}
-                                      onChange={(e) =>
-                                        updateSNDraft({
-                                          max_loss_pct: Number(e.target.value) || 0,
-                                        })
-                                      }
-                                    />
-                                  </div>
-                                </div>
-
-                                <div className="form-field" style={{ gridColumn: "1 / -1" }}>
-                                  <label>CANDIDATE SOURCE IPS / CIDRS TO TEST</label>
-                                  <input
-                                    value={m27TesterSourcesRaw}
-                                    onChange={(e) =>
-                                      setM27TesterSourcesRaw(e.target.value)
-                                    }
-                                    placeholder="8.8.8.8, 1.1.1.1, 9.9.9.9, 198.51.100.0/24"
-                                  />
-                                </div>
-                              </div>
-
-                              {m27Tester && m27Tester.status !== "idle" && (
-                                <div
-                                  style={{
-                                    marginTop: "10px",
-                                    fontSize: "12px",
-                                    display: "flex",
-                                    flexDirection: "column",
-                                    gap: "6px",
-                                  }}
-                                >
-                                  <div>
-                                    <span>
-                                      Tester Status:{" "}
-                                      <strong>
-                                        {m27Tester.status.toUpperCase()}
-                                      </strong>{" "}
-                                      ({m27Tester.mode} /{" "}
-                                      {m27Tester.protocol?.toUpperCase()})
-                                    </span>
-                                    {m27Tester.error && (
-                                      <span
-                                        style={{
-                                          color: "#ef4444",
-                                          marginLeft: "8px",
-                                        }}
-                                      >
-                                        — {m27Tester.error}
-                                      </span>
-                                    )}
-                                  </div>
-
-                                  {m27Tester.passed &&
-                                    m27Tester.passed.length > 0 && (
-                                      <div
-                                        style={{
-                                          display: "flex",
-                                          flexWrap: "wrap",
-                                          gap: "6px",
-                                        }}
-                                      >
-                                        {m27Tester.passed.map((item, idx) => (
-                                          <span
-                                            key={idx}
-                                            className="disc-pill disc-ok"
-                                          >
-                                            {item.ip} ({item.received}/
-                                            {item.sent} • {item.loss_pct}% loss)
-                                          </span>
-                                        ))}
-                                      </div>
-                                    )}
-                                </div>
-                              )}
                             </div>
 
                             {errBanner && (
