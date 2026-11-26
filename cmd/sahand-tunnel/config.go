@@ -106,10 +106,10 @@ type LifelineEvent struct {
 
 type GREFRPForwardRule struct {
 	Name          string `json:"name"`
-	Protocol      string `json:"protocol"`        // "tcp", "udp", or "tcp+udp"
-	LocalAddr     string `json:"local_addr"`      // default "127.0.0.1"
-	LocalPort     string `json:"local_port"`      // single port "45001" or range "45001-45005"
-	RemotePort    string `json:"remote_port"`     // single port "45001" or range "45001-45005"
+	Protocol      string `json:"protocol"`    // "tcp", "udp", or "tcp+udp"
+	LocalAddr     string `json:"local_addr"`  // default "127.0.0.1"
+	LocalPort     string `json:"local_port"`  // single port "45001" or range "45001-45005"
+	RemotePort    string `json:"remote_port"` // single port "45001" or range "45001-45005"
 	UseEncryption bool   `json:"use_encryption"`
 	UseCompress   bool   `json:"use_compression"`
 	ProxyProtoV2  bool   `json:"proxy_proto_v2"`
@@ -288,6 +288,7 @@ type TunnelConfig struct {
 	Security       int                `json:"security"`
 	TrafficType    string             `json:"traffic_type"`
 	Implemented    bool               `json:"implemented"`
+	Experimental   bool               `json:"experimental"`
 	Enabled        bool               `json:"enabled"`
 	ListenPort     int                `json:"listen_port"`
 	ForwardPorts   string             `json:"forward_ports"`
@@ -415,6 +416,22 @@ type NodeInfo struct {
 type Session struct {
 	ExpiresAt time.Time
 }
+
+// stableMethods are the transports considered production-ready: they have
+// automated tests and/or follow well-understood, widely deployed designs.
+// Everything else is shown as EXPERIMENTAL in the panel until it has been
+// validated on real Iranian networks.
+var stableMethods = map[int]bool{
+	1:  true, // WSS
+	2:  true, // gRPC
+	8:  true, // QUIC
+	10: true, // Noise TCP Stealth
+	11: true, // Reverse TCP
+	20: true, // mTLS Stream
+	24: true, // SAHAND-RAW
+}
+
+func isExperimentalMethod(id int) bool { return !stableMethods[id] }
 
 var methodCatalogue = []MethodCatalogueItem{
 	{1, "WSS", 95, "tcp", true, 28001, []string{"listen_port", "forward_ports", "sni", "ws_path", "speed_limit_mbps"}},
@@ -958,6 +975,7 @@ func defaultTunnelsForServer() []TunnelConfig {
 			Security:       item.Security,
 			TrafficType:    item.SupportedTraffic,
 			Implemented:    item.Implemented,
+			Experimental:   isExperimentalMethod(item.ID),
 			Enabled:        item.ID == 1,
 			ListenPort:     item.DefaultPort,
 			ForwardPorts:   strconv.Itoa(32000 + item.ID),
@@ -1006,6 +1024,7 @@ func normalizeTunnels(existing []TunnelConfig) []TunnelConfig {
 			cur.Security = def.Security
 			cur.TrafficType = def.TrafficType
 			cur.Implemented = def.Implemented
+			cur.Experimental = def.Experimental
 			if cur.ListenPort < 1024 ||
 				cur.ListenPort > 65535 ||
 				cur.ListenPort == 10200+def.ID ||
@@ -1269,30 +1288,10 @@ func resolveMasterKeyMaterial(cfg Config) (signPrivHex, signPubHex, noisePrivHex
 		return signPrivHex, signPubHex, noisePrivHex, noisePubHex, nil
 	}
 
-	seedMaterial := cfg.TokenSecret + "|" + cfg.NodeID
-	if strings.TrimSpace(seedMaterial) == "|" {
-		seedMaterial = "default-test-master-seed"
-	}
-
-	if !validateEd25519KeypairHex(signPrivHex, signPubHex) {
-		edSeed := sha256.Sum256([]byte("sahand-master-ed25519-test-seed-v2|" + seedMaterial))
-		priv := ed25519.NewKeyFromSeed(edSeed[:])
-		pub := priv.Public().(ed25519.PublicKey)
-		signPrivHex = hex.EncodeToString(priv)
-		signPubHex = hex.EncodeToString(pub)
-	}
-
-	if !validateX25519KeypairHex(noisePrivHex, noisePubHex) {
-		xSeed := sha256.Sum256([]byte("sahand-master-x25519-test-seed-v2|" + seedMaterial))
-		priv, xErr := ecdh.X25519().NewPrivateKey(xSeed[:])
-		if xErr != nil {
-			return "", "", "", "", xErr
-		}
-		noisePrivHex = hex.EncodeToString(priv.Bytes())
-		noisePubHex = hex.EncodeToString(priv.PublicKey().Bytes())
-	}
-
-	return signPrivHex, signPubHex, noisePrivHex, noisePubHex, nil
+	// Security: never derive long-term Master keys from config strings or fixed
+	// test seeds. ensureCryptoMaterial() generates them with crypto/rand and
+	// persists them; if they are still missing here, fail closed.
+	return "", "", "", "", errors.New("master key material is missing or invalid; restart the service so it can generate fresh keys")
 }
 
 func encodeCanonicalTokenPayload(tp TokenPayload) ([]byte, error) {

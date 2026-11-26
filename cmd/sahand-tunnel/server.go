@@ -1554,6 +1554,16 @@ func isHTTPS(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
+	// Only trust X-Forwarded-Proto from a local reverse proxy (e.g. Caddy on
+	// 127.0.0.1); a remote client must not be able to spoof it.
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return false
+	}
 	return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 }
 

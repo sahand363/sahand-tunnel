@@ -248,6 +248,7 @@ type TunnelConfig = {
   security: number;
   traffic_type: string;
   implemented: boolean;
+  experimental?: boolean;
   enabled: boolean;
   listen_port: number;
   forward_ports: string;
@@ -308,10 +309,12 @@ function formatBytes(bytes: number): string {
   return `${val.toFixed(val >= 10 || idx === 0 ? 0 : 1)} ${units[idx]}`;
 }
 
-function securityTierClass(sec: number): string {
-  if (sec >= 85) return "sec-high";
-  if (sec >= 65) return "sec-mid";
-  return "sec-low";
+function maturityClass(experimental?: boolean): string {
+  return experimental ? "sec-mid" : "sec-high";
+}
+
+function maturityLabel(experimental?: boolean): string {
+  return experimental ? "EXPERIMENTAL" : "STABLE";
 }
 
 function formatInitiatorFallback(role: Role, dir?: string, explicit?: string): string {
@@ -1935,8 +1938,8 @@ export default function App() {
                           <span>
                             #{String(t.id).padStart(2, "0")} {t.name}
                           </span>
-                          <span className={`sec-badge ${securityTierClass(t.security)}`}>
-                            {t.security}%
+                          <span className={`sec-badge ${maturityClass(t.experimental)}`}>
+                            {maturityLabel(t.experimental)}
                           </span>
                         </div>
 
@@ -2235,7 +2238,7 @@ export default function App() {
                                 <span className="active-carrier-tag">
                                   {" "}
                                   • Method {String(server.active_method_id).padStart(2, "0")} (
-                                  {server.active_method} {server.active_security}%) • Port{" "}
+                                  {server.active_method}) • Port{" "}
                                   {server.active_port || 28000 + server.active_method_id} •{" "}
                                   {server.active_latency_ms}ms
                                   {whoConnected ? ` • ${whoConnected}` : ""}
@@ -2389,13 +2392,6 @@ export default function App() {
                                     <span className="history-method">
                                       #{String(item.method_id).padStart(2, "0")}{" "}
                                       {item.method_name}
-                                    </span>
-                                    <span
-                                      className={`sec-badge ${securityTierClass(
-                                        item.security
-                                      )}`}
-                                    >
-                                      {item.security}%
                                     </span>
                                   </div>
 
@@ -2623,8 +2619,8 @@ export default function App() {
                           >
                             <span className="port-chip">:{tunnel.listen_port}</span>
 
-                            <span className={`sec-badge ${securityTierClass(tunnel.security)}`}>
-                              {tunnel.security}%
+                            <span className={`sec-badge ${maturityClass(tunnel.experimental)}`}>
+                              {maturityLabel(tunnel.experimental)}
                             </span>
 
                             {tunnel.id === 25 && tunnel.gre_frp?.diagnostics?.active_path && (

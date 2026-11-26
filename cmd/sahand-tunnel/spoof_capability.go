@@ -712,8 +712,9 @@ func RunBidirectionalSpoofCapabilityVerify(peer ServerPeer, rawSpoofIPs string) 
 
 	tlsConn := tls.Client(rawConn, &tls.Config{
 		ServerName:         "www.speedtest.net",
-		InsecureSkipVerify: true,
+		InsecureSkipVerify: true, // self-signed carrier cert; authenticity enforced by pin below
 		MinVersion:         tls.VersionTLS12,
+		VerifyConnection:   pinVerifyConnection(peerPin(peer, tc26)),
 	})
 	if err := tlsConn.Handshake(); err != nil {
 		return SpoofCapabilityReport{}, err

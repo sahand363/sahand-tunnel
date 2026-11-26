@@ -42,6 +42,10 @@ func setupQUICTestEnvironment(t *testing.T, quicPort int, forwardPorts string, s
 		TLSKeyPEM:   keyPEM,
 		CertPin:     pin,
 	}
+	if _, err := ensureCryptoMaterial(&appCfg); err != nil {
+		stateMu.Unlock()
+		t.Fatalf("failed to generate master key material: %v", err)
+	}
 	stateMu.Unlock()
 
 	tunnels := defaultTunnelsForServer()

@@ -1198,8 +1198,9 @@ func dialSpoofWGCarrier(peer ServerPeer, tc TunnelConfig, cmd byte, targetPort i
 
 	tlsConn := tls.Client(rawConn, &tls.Config{
 		ServerName:         "www.speedtest.net",
-		InsecureSkipVerify: true,
+		InsecureSkipVerify: true, // self-signed carrier cert; authenticity enforced by pin below
 		MinVersion:         tls.VersionTLS12,
+		VerifyConnection:   pinVerifyConnection(peerPin(peer, tc)),
 	})
 	if err := tlsConn.Handshake(); err != nil {
 		_ = rawConn.Close()

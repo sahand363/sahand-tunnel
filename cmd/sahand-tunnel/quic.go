@@ -338,7 +338,7 @@ func makeQUICConnectionIdentity(peer ServerPeer, tc TunnelConfig, plane string) 
 		LocalNodeID:    localNodeID,
 		MethodID:       tc.ID,
 		Plane:          plane,
-		RemoteEndpoint: fmt.Sprintf("%s:%d", strings.TrimSpace(peer.IP), tc.ListenPort),
+		RemoteEndpoint: net.JoinHostPort(strings.TrimSpace(peer.IP), strconv.Itoa(tc.ListenPort)),
 		ListenPort:     tc.ListenPort,
 		ConfigGen:      gen,
 	}
@@ -791,7 +791,7 @@ func probeQUIC(peer ServerPeer, tc TunnelConfig, localNodeID string) MethodResul
 		return res
 	}
 
-	endpoint := fmt.Sprintf("%s:%d", strings.TrimSpace(peer.IP), tc.ListenPort)
+	endpoint := net.JoinHostPort(strings.TrimSpace(peer.IP), strconv.Itoa(tc.ListenPort))
 
 	// 1. Primary: Genuine quic-go over UDP
 	dialCtx, dialCancel := context.WithTimeout(context.Background(), 2200*time.Millisecond)
@@ -896,7 +896,7 @@ func probeQUICTCPFallback(peer ServerPeer, tc TunnelConfig, localNodeID string) 
 		TestedAt:  formatMasterClockSec(masterNow()),
 	}
 
-	targetAddr := fmt.Sprintf("%s:%d", strings.TrimSpace(peer.IP), tc.ListenPort)
+	targetAddr := net.JoinHostPort(strings.TrimSpace(peer.IP), strconv.Itoa(tc.ListenPort))
 	start := time.Now()
 	dialer := &net.Dialer{Timeout: 3500 * time.Millisecond}
 	rawConn, err := dialer.Dial("tcp", targetAddr)
@@ -991,7 +991,7 @@ func handleQUICProbeStream(stream *quic.Stream, reg *quicPeerRegistration, remot
 }
 
 func pushQUICParitySync(peer ServerPeer, tc TunnelConfig, latencyMS int64) bool {
-	endpoint := fmt.Sprintf("%s:%d", strings.TrimSpace(peer.IP), tc.ListenPort)
+	endpoint := net.JoinHostPort(strings.TrimSpace(peer.IP), strconv.Itoa(tc.ListenPort))
 	if isQUICUDPBlocked(endpoint) {
 		return false
 	}
@@ -1129,7 +1129,7 @@ func handleQUICParitySyncStream(stream *quic.Stream, reg *quicPeerRegistration, 
 // ============================================================================
 
 func forwardQUICTraffic(client net.Conn, peer ServerPeer, tc TunnelConfig, targetPort string) {
-	endpoint := fmt.Sprintf("%s:%d", strings.TrimSpace(peer.IP), tc.ListenPort)
+	endpoint := net.JoinHostPort(strings.TrimSpace(peer.IP), strconv.Itoa(tc.ListenPort))
 
 	if !isQUICUDPBlocked(endpoint) {
 		ctx, cancel := context.WithTimeout(context.Background(), 1800*time.Millisecond)
@@ -1167,7 +1167,7 @@ func forwardQUICTraffic(client net.Conn, peer ServerPeer, tc TunnelConfig, targe
 func forwardQUICStreamTCPFallback(client net.Conn, peer ServerPeer, tc TunnelConfig, targetPort string) {
 	defer client.Close()
 
-	remoteAddr := fmt.Sprintf("%s:%d", strings.TrimSpace(peer.IP), tc.ListenPort)
+	remoteAddr := net.JoinHostPort(strings.TrimSpace(peer.IP), strconv.Itoa(tc.ListenPort))
 	dialer := &net.Dialer{Timeout: 6 * time.Second, KeepAlive: 30 * time.Second}
 	rawConn, err := dialer.Dial("tcp", remoteAddr)
 	if err != nil {

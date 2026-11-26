@@ -146,6 +146,27 @@ func verifyCertPin(rawCerts [][]byte, expectedPin string) error {
 	return nil
 }
 
+// pinVerifyConnection returns a tls VerifyConnection callback that enforces the
+// SHA-256 certificate pin of the peer's leaf certificate (empty pin = no check,
+// matching verifyCertPin semantics for legacy pairings).
+func pinVerifyConnection(pin string) func(tls.ConnectionState) error {
+	return func(cs tls.ConnectionState) error {
+		raw := make([][]byte, 0, len(cs.PeerCertificates))
+		for _, c := range cs.PeerCertificates {
+			raw = append(raw, c.Raw)
+		}
+		return verifyCertPin(raw, pin)
+	}
+}
+
+// peerPin picks the per-tunnel pin first, then the peer-wide pin.
+func peerPin(peer ServerPeer, tc TunnelConfig) string {
+	if pin := strings.TrimSpace(tc.CertPin); pin != "" {
+		return pin
+	}
+	return strings.TrimSpace(peer.RemoteCertPin)
+}
+
 func parsePortList(raw string) []string {
 	var res []string
 	for _, part := range strings.Split(raw, ",") {
@@ -1221,7 +1242,7 @@ func pushParitySyncOverMethod(peer ServerPeer, tc TunnelConfig, latencyMS int64)
 	aNoisePub := appCfg.AgentNoiseStaticPublicKey
 	stateMu.RUnlock()
 
-	targetAddr := fmt.Sprintf("%s:%d", peer.IP, tc.ListenPort)
+	targetAddr := net.JoinHostPort(peer.IP, strconv.Itoa(tc.ListenPort))
 	rawConn, err := net.DialTimeout("tcp", targetAddr, 4*time.Second)
 	if err != nil {
 		return false
@@ -1238,8 +1259,9 @@ func pushParitySyncOverMethod(peer ServerPeer, tc TunnelConfig, latencyMS int64)
 	if tc.ID != 6 {
 		tlsConn := tls.Client(rawConn, &tls.Config{
 			ServerName:         sni,
-			InsecureSkipVerify: true,
+			InsecureSkipVerify: true, // self-signed carrier cert; authenticity enforced by pin below
 			MinVersion:         tls.VersionTLS12,
+			VerifyConnection:   pinVerifyConnection(peerPin(peer, tc)),
 		})
 		if err := tlsConn.Handshake(); err != nil {
 			return false

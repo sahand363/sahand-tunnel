@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -18,7 +19,7 @@ func probeHTTPSProxy(peer ServerPeer, tc TunnelConfig, localNodeID string) Metho
 		TestedAt:  time.Now().UTC().Format("15:04:05 UTC"),
 	}
 
-	targetAddr := fmt.Sprintf("%s:%d", peer.IP, tc.ListenPort)
+	targetAddr := net.JoinHostPort(peer.IP, strconv.Itoa(tc.ListenPort))
 	start := time.Now()
 	dialer := &net.Dialer{Timeout: 4 * time.Second}
 	rawConn, err := dialer.Dial("tcp", targetAddr)
@@ -127,7 +128,7 @@ func handleHTTPSProxyIncomingTraffic(conn net.Conn, br *bufio.Reader, tc TunnelC
 func forwardHTTPSProxyTraffic(client net.Conn, peer ServerPeer, tc TunnelConfig, targetPort string) {
 	defer client.Close()
 
-	remoteAddr := fmt.Sprintf("%s:%d", peer.IP, tc.ListenPort)
+	remoteAddr := net.JoinHostPort(peer.IP, strconv.Itoa(tc.ListenPort))
 	dialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
 	rawConn, err := dialer.Dial("tcp", remoteAddr)
 	if err != nil {
