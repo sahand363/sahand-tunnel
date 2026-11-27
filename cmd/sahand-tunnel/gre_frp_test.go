@@ -25,7 +25,7 @@ func setupGREFRPTestEnv(t *testing.T) (ServerPeer, TunnelConfig) {
 			break
 		}
 	}
-	if greTC.ID != 25 || greTC.Name != "GRE + FRP" {
+	if greTC.ID != 25 || greTC.Name != "GRE + TLS Carrier" {
 		t.Fatalf("Method 25 (GRE + FRP) not found in defaultTunnelsForServer")
 	}
 	return peer, greTC

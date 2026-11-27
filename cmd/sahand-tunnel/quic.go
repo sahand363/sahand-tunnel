@@ -24,8 +24,13 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
+// TLS-over-TCP fallback of method 08: advertise ordinary HTTPS ALPNs (h3 is
+// never negotiated over TCP by real clients).
+var quicTCPFallbackALPN = []string{"h2", "http/1.1"}
+
 const (
-	quicALPN = "sahand-quic-v1"
+	// Standard HTTP/3 ALPN only; no product-specific identifier on the wire.
+	quicALPN = "h3"
 
 	quicStreamTypeProbe      byte = 0x01
 	quicStreamTypeParitySync byte = 0x02
@@ -306,7 +311,7 @@ func buildQUICClientTLSConfig(peer ServerPeer, tc TunnelConfig) *tls.Config {
 		ServerName:         sni,
 		InsecureSkipVerify: true,
 		MinVersion:         tls.VersionTLS13,
-		NextProtos:         []string{quicALPN, "h3"},
+		NextProtos:         []string{quicALPN},
 		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 			return verifyCertPin(rawCerts, pin)
 		},
@@ -317,7 +322,7 @@ func buildQUICServerTLSConfig() *tls.Config {
 	return &tls.Config{
 		Certificates: []tls.Certificate{localCert},
 		MinVersion:   tls.VersionTLS13,
-		NextProtos:   []string{quicALPN, "h3"},
+		NextProtos:   []string{quicALPN},
 	}
 }
 
@@ -926,7 +931,7 @@ func probeQUICTCPFallback(peer ServerPeer, tc TunnelConfig, localNodeID string) 
 		ServerName:         sni,
 		InsecureSkipVerify: true,
 		MinVersion:         tls.VersionTLS13,
-		NextProtos:         []string{quicALPN, "h3", "quic", "h2"},
+		NextProtos:         quicTCPFallbackALPN,
 		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 			return verifyCertPin(rawCerts, pin)
 		},
@@ -940,8 +945,14 @@ func probeQUICTCPFallback(peer ServerPeer, tc TunnelConfig, localNodeID string) 
 	}
 	defer tlsConn.Close()
 
-	req := fmt.Sprintf("QUIC probe:%d SAHAND-QUIC/1.0\r\nX-Tunnel-Mode: quic\r\nX-Sahand-Peer: %s\r\nX-Sahand-Node: %s\r\nX-Sahand-Time: %s\r\nX-Target-Port: probe:%d\r\n\r\n",
-		tc.ListenPort, peer.ID, localNodeID, buildMasterTimeHeader(), tc.ListenPort)
+	authLine, err := tunnelAuthHeaderLine(peer, tunnelProbePurpose(strconv.Itoa(tc.ListenPort)))
+	if err != nil {
+		res.Success = false
+		res.ErrorReason = "Authentication failure"
+		return res
+	}
+	req := fmt.Sprintf("QUIC probe:%d SAHAND-QUIC/1.0\r\nX-Tunnel-Mode: quic\r\n%sX-Sahand-Time: %s\r\nX-Target-Port: probe:%d\r\n\r\n",
+		tc.ListenPort, authLine, buildMasterTimeHeader(), tc.ListenPort)
 
 	if _, err := tlsConn.Write([]byte(req)); err != nil {
 		res.Success = false
@@ -1189,7 +1200,7 @@ func forwardQUICStreamTCPFallback(client net.Conn, peer ServerPeer, tc TunnelCon
 		ServerName:         sni,
 		InsecureSkipVerify: true,
 		MinVersion:         tls.VersionTLS13,
-		NextProtos:         []string{quicALPN, "h3", "quic", "h2"},
+		NextProtos:         quicTCPFallbackALPN,
 		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 			return verifyCertPin(rawCerts, pin)
 		},
@@ -1201,8 +1212,12 @@ func forwardQUICStreamTCPFallback(client net.Conn, peer ServerPeer, tc TunnelCon
 	}
 	defer tlsConn.Close()
 
-	req := fmt.Sprintf("QUIC 127.0.0.1:%s SAHAND-QUIC/1.0\r\nX-Tunnel-Mode: quic\r\nX-Sahand-Peer: %s\r\nX-Target-Port: %s\r\n\r\n",
-		targetPort, peer.ID, targetPort)
+	authLine, err := tunnelAuthHeaderLine(peer, tunnelForwardPurpose(targetPort))
+	if err != nil {
+		return
+	}
+	req := fmt.Sprintf("QUIC 127.0.0.1:%s SAHAND-QUIC/1.0\r\nX-Tunnel-Mode: quic\r\n%sX-Target-Port: %s\r\n\r\n",
+		targetPort, authLine, targetPort)
 
 	if _, err := tlsConn.Write([]byte(req)); err != nil {
 		return

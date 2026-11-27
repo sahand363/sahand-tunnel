@@ -21,11 +21,11 @@ const (
 	udpRelayMagic0 byte = 0x55 // 'U'
 	udpRelayMagic1 byte = 0x52 // 'R'
 
-	udpRelayTypeProbe        byte = 0x01
-	udpRelayTypeProbeAck     byte = 0x02
-	udpRelayTypeParitySync   byte = 0x03
-	udpRelayTypeParityAck    byte = 0x04
-	udpRelayTypeData         byte = 0x05
+	udpRelayTypeProbe      byte = 0x01
+	udpRelayTypeProbeAck   byte = 0x02
+	udpRelayTypeParitySync byte = 0x03
+	udpRelayTypeParityAck  byte = 0x04
+	udpRelayTypeData       byte = 0x05
 
 	// 16-byte compact binary UDP Relay header:
 	// [Magic:2][Type:1][Flags:1][SessionID:4][TargetPort:2][HMAC-48:6]
@@ -274,9 +274,9 @@ func (m *udpRelayExitManager) getOrCreateSession(
 }
 
 var (
-	udpRelayMu          sync.RWMutex
-	udpRelayExitMuxes   = make(map[string]*udpRelayExitManager)
-	udpRelayEntryMuxes  = make(map[string]*udpRelayEntryManager)
+	udpRelayMu         sync.RWMutex
+	udpRelayExitMuxes  = make(map[string]*udpRelayExitManager)
+	udpRelayEntryMuxes = make(map[string]*udpRelayEntryManager)
 )
 
 func stopUDPRelayPeerResources(peerID string) {

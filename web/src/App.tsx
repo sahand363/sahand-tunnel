@@ -20,6 +20,7 @@ import {
   SkipForward,
   Trash2,
 } from "lucide-react";
+import logoUrl from "./assets/logo.svg";
 
 type Tab = "servers" | "tunnels" | "analytics";
 type Role = "master" | "agent";
@@ -269,11 +270,13 @@ function formatBytes(bytes: number): string {
   return `${val.toFixed(val >= 10 || idx === 0 ? 0 : 1)} ${units[idx]}`;
 }
 
-function maturityClass(experimental?: boolean): string {
+function maturityClass(experimental?: boolean, implemented?: boolean): string {
+  if (implemented === false) return "sec-low";
   return experimental ? "sec-mid" : "sec-high";
 }
 
-function maturityLabel(experimental?: boolean): string {
+function maturityLabel(experimental?: boolean, implemented?: boolean): string {
+  if (implemented === false) return "DISABLED";
   return experimental ? "EXPERIMENTAL" : "STABLE";
 }
 
@@ -1180,9 +1183,7 @@ export default function App() {
 
       <header className="topbar">
         <div className="brand">
-          <div className="brand-mark">
-            <Shield size={18} strokeWidth={2.2} />
-          </div>
+          <img className="brand-logo" src={logoUrl} alt="Sahand Tunnel" />
           <span>
             Sahand<span className="brand-light">Tunnel</span>
           </span>
@@ -1493,8 +1494,8 @@ export default function App() {
                           <span>
                             #{String(t.id).padStart(2, "0")} {t.name}
                           </span>
-                          <span className={`sec-badge ${maturityClass(t.experimental)}`}>
-                            {maturityLabel(t.experimental)}
+                          <span className={`sec-badge ${maturityClass(t.experimental, t.implemented)}`}>
+                            {maturityLabel(t.experimental, t.implemented)}
                           </span>
                         </div>
 
@@ -2169,8 +2170,8 @@ export default function App() {
                           >
                             <span className="port-chip">:{tunnel.listen_port}</span>
 
-                            <span className={`sec-badge ${maturityClass(tunnel.experimental)}`}>
-                              {maturityLabel(tunnel.experimental)}
+                            <span className={`sec-badge ${maturityClass(tunnel.experimental, tunnel.implemented)}`}>
+                              {maturityLabel(tunnel.experimental, tunnel.implemented)}
                             </span>
 
                             {tunnel.id === 25 && tunnel.gre_frp?.diagnostics?.active_path && (
@@ -2625,7 +2626,7 @@ export default function App() {
                             <div className="settings-title" style={{ marginTop: "18px" }}>
                               <Shield size={15} />
                               <span>
-                                2. FRP Port-Forwarding Engine Settings (Official v{gfDraft.frp_version || "0.61.1"})
+                                2. Port-Forwarding Rules (built-in TLS carrier; FRP v{gfDraft.frp_version || "0.61.1"} configs are written but not started)
                               </span>
                             </div>
 
@@ -2904,7 +2905,7 @@ export default function App() {
                                   }}
                                 >
                                   <span style={{ fontWeight: 700, fontSize: "13px" }}>
-                                    4. Live GRE + FRP Diagnostics & Service Management
+                                    4. Live GRE + TLS Carrier Diagnostics & Service Management
                                   </span>
                                   <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
                                     <button
@@ -2931,7 +2932,7 @@ export default function App() {
                                         )
                                       }
                                     >
-                                      <span>Install FRP v0.61.1</span>
+                                      <span>Install FRP v0.61.1 (optional, not started)</span>
                                     </button>
                                     <button
                                       type="button"
@@ -3027,7 +3028,7 @@ export default function App() {
                                 >
                                   <Save size={14} />
                                   <span>
-                                    {isSaving ? "Saving..." : "Save GRE + FRP Settings"}
+                                    {isSaving ? "Saving..." : "Save GRE + TLS Carrier Settings"}
                                   </span>
                                 </button>
 

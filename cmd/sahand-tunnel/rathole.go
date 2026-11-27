@@ -235,7 +235,7 @@ func generateEphemeralX25519() (priv [32]byte, pub [32]byte, err error) {
 
 // ratholeNoiseConn wraps a raw TCP net.Conn with Noise_NK_25519_ChaChaPoly_BLAKE2s framing.
 type ratholeNoiseConn struct {
-	 net.Conn
+	net.Conn
 	readMu  sync.Mutex
 	writeMu sync.Mutex
 	rx      *ratholeCipherState

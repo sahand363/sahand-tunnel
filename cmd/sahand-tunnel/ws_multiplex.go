@@ -682,7 +682,6 @@ func getOrDialWSMuxSession(peer ServerPeer, tc TunnelConfig, timeout time.Durati
 			"Connection: Upgrade\r\n"+
 			"Sec-WebSocket-Key: %s\r\n"+
 			"Sec-WebSocket-Version: 13\r\n"+
-			"Sec-WebSocket-Protocol: wsmux.v1\r\n"+
 			"X-WSMux-Peer: %s\r\n"+
 			"X-WSMux-Auth: %s\r\n"+
 			"X-Sahand-Time: %s\r\n\r\n",
@@ -811,8 +810,7 @@ func handleIncomingWSMultiplexConn(conn net.Conn, peer ServerPeer, tc TunnelConf
 		"HTTP/1.1 101 Switching Protocols\r\n"+
 			"Upgrade: websocket\r\n"+
 			"Connection: Upgrade\r\n"+
-			"Sec-WebSocket-Accept: %s\r\n"+
-			"Sec-WebSocket-Protocol: wsmux.v1\r\n\r\n",
+			"Sec-WebSocket-Accept: %s\r\n\r\n",
 		acceptKey,
 	)
 	if _, err := conn.Write([]byte(resp)); err != nil {

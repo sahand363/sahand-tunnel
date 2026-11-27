@@ -43,12 +43,12 @@ const (
 	socks5ATYPIPv6   byte = 0x04
 
 	// RFC 1928 Reply Codes
-	socks5RepSucceeded        byte = 0x00
-	socks5RepGeneralFailure   byte = 0x01
-	socks5RepNotAllowed       byte = 0x02
-	socks5RepHostUnreachable  byte = 0x04
+	socks5RepSucceeded         byte = 0x00
+	socks5RepGeneralFailure    byte = 0x01
+	socks5RepNotAllowed        byte = 0x02
+	socks5RepHostUnreachable   byte = 0x04
 	socks5RepConnectionRefused byte = 0x05
-	socks5RepCmdNotSupported  byte = 0x07
+	socks5RepCmdNotSupported   byte = 0x07
 
 	// Internal Engine 1 / UDP target domains carried over ATYP=0x03
 	socks5DomainProbe      = "probe.sahand"

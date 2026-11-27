@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -26,10 +28,12 @@ const (
 	httpUpgradeModeForward    = "stream"
 )
 
-func computeHTTPUpgradeAuth(authKey []byte, peerID, mode, targetPort, tsStr string) string {
+// computeHTTPUpgradeAuth binds the credential to the per-request random
+// Sec-WebSocket-Key, which doubles as the replay nonce.
+func computeHTTPUpgradeAuth(authKey []byte, peerID, mode, targetPort, tsStr, secKey string) string {
 	mac := hmac.New(sha256.New, authKey)
-	_, _ = mac.Write([]byte("sahand-rfc9110-httpupgrade-v1:"))
-	_, _ = mac.Write([]byte(peerID + "|" + mode + "|" + targetPort + "|" + tsStr))
+	_, _ = mac.Write([]byte("sahand-rfc9110-httpupgrade-v2:"))
+	_, _ = mac.Write([]byte(peerID + "|" + mode + "|" + targetPort + "|" + tsStr + "|" + secKey))
 	return hex.EncodeToString(mac.Sum(nil)[:16])
 }
 
@@ -85,23 +89,32 @@ func dialHTTPUpgradeSession(
 
 	upgPath := normalizePollPath(tc.WSPath)
 	tsStr := strconv.FormatInt(time.Now().Unix(), 10)
-	sig := computeHTTPUpgradeAuth(authKey, peer.ID, mode, targetPort, tsStr)
+	var keyBytes [16]byte
+	if _, err := io.ReadFull(rand.Reader, keyBytes[:]); err != nil {
+		_ = tlsConn.Close()
+		return nil, nil, err
+	}
+	secKey := base64.StdEncoding.EncodeToString(keyBytes[:])
+	sig := computeHTTPUpgradeAuth(authKey, peer.ID, mode, targetPort, tsStr, secKey)
 
-	// Genuine RFC 9110 Section 7.8 / Xray httpupgrade request:
-	// Requests 101 Switching Protocols without RFC 6455 Sec-WebSocket-Key framing overhead.
+	// RFC 9110 §7.8 / Xray-style httpupgrade request. It carries a real RFC 6455
+	// Sec-WebSocket-Key/Version so CDNs and reverse proxies accept the upgrade;
+	// after 101 the stream is raw bytes (no WebSocket framing).
 	req := fmt.Sprintf(
 		"GET %s HTTP/1.1\r\n"+
 			"Host: %s\r\n"+
 			"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36\r\n"+
 			"Connection: Upgrade\r\n"+
 			"Upgrade: websocket\r\n"+
+			"Sec-WebSocket-Key: %s\r\n"+
+			"Sec-WebSocket-Version: 13\r\n"+
 			"X-Upgrade-Peer: %s\r\n"+
 			"X-Upgrade-Mode: %s\r\n"+
 			"X-Upgrade-Port: %s\r\n"+
 			"X-Upgrade-TS: %s\r\n"+
 			"X-Upgrade-Auth: %s\r\n"+
 			"X-Sahand-Time: %s\r\n\r\n",
-		upgPath, sni, peer.ID, mode, targetPort, tsStr, sig, buildMasterTimeHeader(),
+		upgPath, sni, secKey, peer.ID, mode, targetPort, tsStr, sig, buildMasterTimeHeader(),
 	)
 
 	if _, err := tlsConn.Write([]byte(req)); err != nil {
@@ -123,6 +136,7 @@ func dialHTTPUpgradeSession(
 		return nil, nil, errors.New("http upgrade rejected by peer")
 	}
 
+	var acceptHdr string
 	for {
 		line, err := br.ReadString('\n')
 		if err != nil {
@@ -132,6 +146,13 @@ func dialHTTPUpgradeSession(
 		if line == "\r\n" || line == "\n" {
 			break
 		}
+		if strings.HasPrefix(strings.ToLower(line), "sec-websocket-accept:") {
+			acceptHdr = strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
+		}
+	}
+	if subtle.ConstantTimeCompare([]byte(acceptHdr), []byte(computeWSAcceptKey(secKey))) != 1 {
+		_ = tlsConn.Close()
+		return nil, nil, errors.New("http upgrade rejected by peer: bad Sec-WebSocket-Accept")
 	}
 
 	return tlsConn, br, nil
@@ -162,14 +183,18 @@ func startHTTPUpgradeServerListener(peer ServerPeer, tc TunnelConfig) (net.Liste
 }
 
 func writeHTTPUpgradeResponse(w io.Writer, status string) error {
+	return writeHTTPUpgradeResponseWithKey(w, status, "")
+}
+
+func writeHTTPUpgradeResponseWithKey(w io.Writer, status, secKey string) error {
 	var resp string
 	if strings.HasPrefix(status, "101") {
 		resp = fmt.Sprintf(
 			"HTTP/1.1 %s\r\n"+
-				"Connection: Upgrade\r\n"+
 				"Upgrade: websocket\r\n"+
-				"X-Upgrade-Status: OK\r\n\r\n",
-			status,
+				"Connection: Upgrade\r\n"+
+				"Sec-WebSocket-Accept: %s\r\n\r\n",
+			status, computeWSAcceptKey(secKey),
 		)
 	} else {
 		resp = fmt.Sprintf(
@@ -205,7 +230,7 @@ func handleIncomingHTTPUpgradeConn(conn net.Conn, peer ServerPeer, tc TunnelConf
 		return
 	}
 
-	var connHdr, upgHdr, peerHdr, modeHdr, portHdr, tsHdr, authHdr, timeHdr string
+	var connHdr, upgHdr, peerHdr, modeHdr, portHdr, tsHdr, authHdr, timeHdr, secKeyHdr string
 	for {
 		line, err := br.ReadString('\n')
 		if err != nil || line == "\r\n" || line == "\n" {
@@ -217,6 +242,8 @@ func handleIncomingHTTPUpgradeConn(conn net.Conn, peer ServerPeer, tc TunnelConf
 			connHdr = strings.ToLower(strings.TrimSpace(strings.SplitN(line, ":", 2)[1]))
 		case strings.HasPrefix(low, "upgrade:"):
 			upgHdr = strings.ToLower(strings.TrimSpace(strings.SplitN(line, ":", 2)[1]))
+		case strings.HasPrefix(low, "sec-websocket-key:"):
+			secKeyHdr = strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
 		case strings.HasPrefix(low, "x-upgrade-peer:"):
 			peerHdr = strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
 		case strings.HasPrefix(low, "x-upgrade-mode:"):
@@ -232,30 +259,46 @@ func handleIncomingHTTPUpgradeConn(conn net.Conn, peer ServerPeer, tc TunnelConf
 		}
 	}
 
-	if timeHdr != "" {
-		applyMasterTimeHeader(timeHdr)
-	}
-
-	if !strings.Contains(connHdr, "upgrade") || upgHdr == "" {
+	if !strings.Contains(connHdr, "upgrade") || upgHdr == "" || secKeyHdr == "" {
 		_ = writeHTTPUpgradeResponse(conn, "400 Bad Request")
 		return
 	}
 
-	expectedSig := computeHTTPUpgradeAuth(authKey, peerHdr, modeHdr, portHdr, tsHdr)
+	// The listener is bound to one peer: its identity, a fresh timestamp and
+	// a one-time Sec-WebSocket-Key are all covered by the HMAC.
+	if subtle.ConstantTimeCompare([]byte(peerHdr), []byte(peer.ID)) != 1 {
+		_ = writeHTTPUpgradeResponse(conn, "401 Unauthorized")
+		return
+	}
+	tsSec, tsErr := strconv.ParseInt(tsHdr, 10, 64)
+	if tsErr != nil {
+		_ = writeHTTPUpgradeResponse(conn, "401 Unauthorized")
+		return
+	}
+	if d := time.Now().Unix() - tsSec; d < -tunnelAuthSkewWindowSec || d > tunnelAuthSkewWindowSec {
+		_ = writeHTTPUpgradeResponse(conn, "401 Unauthorized")
+		return
+	}
+	expectedSig := computeHTTPUpgradeAuth(authKey, peerHdr, modeHdr, portHdr, tsHdr, secKeyHdr)
 	if authHdr == "" || subtle.ConstantTimeCompare([]byte(authHdr), []byte(expectedSig)) != 1 {
 		_ = writeHTTPUpgradeResponse(conn, "401 Unauthorized")
 		return
 	}
+	if !tunnelAuthNonces.checkAndStore("httpupgrade|"+peer.ID+"|"+secKeyHdr, time.Now().Unix()) {
+		_ = writeHTTPUpgradeResponse(conn, "401 Unauthorized")
+		return
+	}
+
+	if timeHdr != "" {
+		applyMasterTimeHeader(timeHdr)
+	}
 
 	remoteHost, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
 	effectivePeerID := peer.ID
-	if peerHdr != "" {
-		effectivePeerID = peerHdr
-	}
 
 	switch modeHdr {
 	case httpUpgradeModeProbe:
-		if err := writeHTTPUpgradeResponse(conn, "101 Switching Protocols"); err != nil {
+		if err := writeHTTPUpgradeResponseWithKey(conn, "101 Switching Protocols", secKeyHdr); err != nil {
 			return
 		}
 		var ping [12]byte
@@ -266,7 +309,7 @@ func handleIncomingHTTPUpgradeConn(conn net.Conn, peer ServerPeer, tc TunnelConf
 		markPeerConnectedInbound(effectivePeerID, remoteHost, tc.ID, tc.ListenPort, 1)
 
 	case httpUpgradeModeParitySync:
-		if err := writeHTTPUpgradeResponse(conn, "101 Switching Protocols"); err != nil {
+		if err := writeHTTPUpgradeResponseWithKey(conn, "101 Switching Protocols", secKeyHdr); err != nil {
 			return
 		}
 		var lenBuf [4]byte
@@ -299,14 +342,11 @@ func handleIncomingHTTPUpgradeConn(conn net.Conn, peer ServerPeer, tc TunnelConf
 			_ = writeHTTPUpgradeResponse(conn, "403 Forbidden")
 			return
 		}
-		targetPort := strings.TrimSpace(portHdr)
-		if targetPort == "" {
-			ports := parsePortList(tc.ForwardPorts)
-			if len(ports) > 0 {
-				targetPort = ports[0]
-			} else {
-				targetPort = strconv.Itoa(32000 + tc.ID)
-			}
+		// Only ports listed in this tunnel's ForwardPorts may be relayed.
+		targetPort, portErr := authorizeWSSTargetPort(tc, portHdr)
+		if portErr != nil {
+			_ = writeHTTPUpgradeResponse(conn, "403 Forbidden")
+			return
 		}
 
 		target, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", targetPort), 5*time.Second)
@@ -317,7 +357,7 @@ func handleIncomingHTTPUpgradeConn(conn net.Conn, peer ServerPeer, tc TunnelConf
 		defer target.Close()
 		enableKeepAlive(target)
 
-		if err := writeHTTPUpgradeResponse(conn, "101 Switching Protocols"); err != nil {
+		if err := writeHTTPUpgradeResponseWithKey(conn, "101 Switching Protocols", secKeyHdr); err != nil {
 			return
 		}
 		_ = conn.SetDeadline(time.Time{})

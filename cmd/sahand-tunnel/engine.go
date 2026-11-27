@@ -300,7 +300,7 @@ func syncServerListeners(peer ServerPeer) {
 			continue
 		}
 
-		// Method 25 (GRE + FRP): Point-to-Point GRE Tunnel + FRP v0.61.1 Port Forwarding Engine
+		// Method 25 (GRE + TLS Carrier): Point-to-Point GRE Tunnel + built-in TLS carrier (FRP is not run)
 		if tc.ID == 25 {
 			cLn, eLns, uConns, err := startGREFRPServer(peer, tc)
 			if err == nil {
@@ -675,6 +675,33 @@ func syncServerListeners(peer ServerPeer) {
 			continue
 		}
 
+		// Method 02 (gRPC) and Method 03 (HTTP/2): real protocol servers on the
+		// method's own port (google.golang.org/grpc, golang.org/x/net/http2).
+		if tc.ID == 2 || tc.ID == 3 {
+			var ln net.Listener
+			var err error
+			if tc.ID == 2 {
+				ln, err = startGRPCServerListener(peer, tc)
+			} else {
+				ln, err = startHTTP2ServerListener(peer, tc)
+			}
+			if err == nil {
+				bound = append(bound, ln)
+			}
+			if tc.Enabled && peer.IP != "" && bindEntries {
+				forwardPorts := parsePortList(tc.ForwardPorts)
+				for _, fp := range forwardPorts {
+					targetPort := fp
+					entryLn, err := net.Listen("tcp", "0.0.0.0:"+targetPort)
+					if err == nil {
+						bound = append(bound, entryLn)
+						go acceptTrafficEntryLoop(entryLn, peer, tc, targetPort)
+					}
+				}
+			}
+			continue
+		}
+
 		if tc.ID == 8 {
 			_ = registerQUICPeerListener(peer, tc)
 		}
@@ -686,10 +713,10 @@ func syncServerListeners(peer ServerPeer) {
 			ln, err = net.Listen("tcp", listenAddr)
 		} else {
 			nextProtos := []string{"http/1.1"}
-			if tc.ID == 2 || tc.ID == 3 || tc.ID == 7 {
+			if tc.ID == 7 {
 				nextProtos = []string{"h2", "http/1.1"}
 			} else if tc.ID == 8 {
-				nextProtos = []string{quicALPN, "h3", "quic", "h2"}
+				nextProtos = quicTCPFallbackALPN
 			}
 			tlsCfg := &tls.Config{
 				Certificates: []tls.Certificate{localCert},
@@ -751,9 +778,9 @@ func handleIncomingTunnelConn(conn net.Conn, peerID string, tc TunnelConfig) {
 		return
 	}
 
-	// Method 03: Binary HTTP/2 connection preface
+	// A raw HTTP/2 preface is not served here: method 03 runs its own
+	// x/net/http2 server on its own port.
 	if strings.HasPrefix(firstLine, "PRI * HTTP/2.0") {
-		handleH2IncomingConn(conn, br, peerID, remoteHost, tc)
 		return
 	}
 
@@ -762,7 +789,7 @@ func handleIncomingTunnelConn(conn net.Conn, peerID string, tc TunnelConfig) {
 		return
 	}
 
-	var targetPort, syncPayloadB64, tunnelMode, peerHeader, timeHeader string
+	var targetPort, syncPayloadB64, tunnelMode, timeHeader, authHeader string
 	for {
 		line, err := br.ReadString('\n')
 		if err != nil || line == "\r\n" || line == "\n" {
@@ -775,15 +802,11 @@ func handleIncomingTunnelConn(conn net.Conn, peerID string, tc TunnelConfig) {
 			syncPayloadB64 = strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
 		} else if strings.HasPrefix(low, "x-tunnel-mode:") {
 			tunnelMode = strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
-		} else if strings.HasPrefix(low, "x-sahand-peer:") {
-			peerHeader = strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
 		} else if strings.HasPrefix(low, "x-sahand-time:") {
 			timeHeader = strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
+		} else if strings.HasPrefix(low, "proxy-authorization:") {
+			authHeader = strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
 		}
-	}
-
-	if timeHeader != "" {
-		applyMasterTimeHeader(timeHeader)
 	}
 
 	if (parts[0] == "CONNECT" || parts[0] == "RELAY" || parts[0] == "STREAM" || parts[0] == "QUIC") && targetPort == "" {
@@ -794,12 +817,29 @@ func handleIncomingTunnelConn(conn net.Conn, peerID string, tc TunnelConfig) {
 		}
 	}
 
-	effectivePeerID := peerID
-	if peerHeader != "" {
-		effectivePeerID = peerHeader
+	// Every request on this listener must be authenticated with the pairing
+	// secret of the peer the listener is bound to (see tunnel_auth.go). The
+	// purpose binds the credential to the sync payload / probe / target port.
+	var purpose string
+	switch {
+	case syncPayloadB64 != "":
+		purpose = tunnelSyncPurpose(syncPayloadB64)
+	case strings.HasPrefix(targetPort, "probe:"):
+		purpose = tunnelProbePurpose(strings.TrimPrefix(targetPort, "probe:"))
+	default:
+		purpose = tunnelForwardPurpose(targetPort)
+	}
+	authedPeerID, authErr := verifyTunnelAuthHeader(authHeader, peerID, purpose)
+	if authErr != nil {
+		rejectTunnelRequest(conn)
+		return
 	}
 
-	// Engine 1: Config Sync & Lifeline Handshake
+	if timeHeader != "" {
+		applyMasterTimeHeader(timeHeader)
+	}
+
+	// Engine 1: Config Sync & Lifeline Handshake (authenticated above)
 	if syncPayloadB64 != "" {
 		raw, err := base64.StdEncoding.DecodeString(syncPayloadB64)
 		if err != nil {
@@ -809,19 +849,21 @@ func handleIncomingTunnelConn(conn net.Conn, peerID string, tc TunnelConfig) {
 		if json.Unmarshal(raw, &pkt) != nil {
 			return
 		}
-		resp := processIncomingSync(effectivePeerID, remoteHost, pkt)
+		if pkt.PeerID != "" && pkt.PeerID != authedPeerID {
+			rejectTunnelRequest(conn)
+			return
+		}
+		resp := processIncomingSync(authedPeerID, remoteHost, pkt)
 		respBytes, _ := json.Marshal(resp)
 		_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n"))
 		_, _ = conn.Write(respBytes)
 		return
 	}
 
-	// Engine 1: Discovery Probe (Methods 02–08)
+	// Engine 1: Discovery Probe (Methods 04–08)
 	if strings.HasPrefix(targetPort, "probe:") {
-		markPeerConnectedInbound(effectivePeerID, remoteHost, tc.ID, tc.ListenPort, 1)
+		markPeerConnectedInbound(authedPeerID, remoteHost, tc.ID, tc.ListenPort, 1)
 		switch {
-		case tc.ID == 2 || tunnelMode == "grpc":
-			handleGRPCProbeReply(conn)
 		case tc.ID == 4 || parts[0] == "CONNECT":
 			handleHTTPConnectProbeReply(conn)
 		case tc.ID == 5 || tunnelMode == "https-proxy":
@@ -842,19 +884,18 @@ func handleIncomingTunnelConn(conn net.Conn, peerID string, tc TunnelConfig) {
 		return
 	}
 
-	_ = conn.SetDeadline(time.Time{})
-	if targetPort == "" {
-		ports := parsePortList(tc.ForwardPorts)
-		if len(ports) > 0 {
-			targetPort = ports[0]
-		} else {
-			targetPort = strconv.Itoa(32000 + tc.ID)
-		}
+	// Only ports explicitly listed in this tunnel's ForwardPorts may be
+	// relayed to 127.0.0.1 (empty request = first configured port).
+	allowedPort, portErr := authorizeWSSTargetPort(tc, targetPort)
+	if portErr != nil {
+		rejectTunnelRequest(conn)
+		return
 	}
+	targetPort = allowedPort
+
+	_ = conn.SetDeadline(time.Time{})
 
 	switch {
-	case tc.ID == 2 || tunnelMode == "grpc":
-		handleGRPCIncomingTraffic(conn, br, tc, targetPort)
 	case tc.ID == 4 || parts[0] == "CONNECT":
 		handleHTTPConnectIncomingTraffic(conn, br, tc, targetPort)
 	case tc.ID == 5 || tunnelMode == "https-proxy":
@@ -1019,6 +1060,17 @@ func processIncomingSync(localPeerID, remoteIP string, pkt SyncPacket) SyncRespo
 	stateMu.Lock()
 	defer stateMu.Unlock()
 
+	matched := false
+	for i := range appCfg.Servers {
+		if localPeerID != "" && appCfg.Servers[i].ID == localPeerID {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return SyncResponse{OK: false}
+	}
+
 	if appCfg.Role == "agent" && pkt.MasterUnix > 0 {
 		appCfg.MasterClockDelta = pkt.MasterUnix - time.Now().Unix()
 		appCfg.MasterTZOffsetSec = pkt.MasterTZOff
@@ -1047,7 +1099,10 @@ func processIncomingSync(localPeerID, remoteIP string, pkt SyncPacket) SyncRespo
 
 	for i := range appCfg.Servers {
 		srv := &appCfg.Servers[i]
-		if srv.ID == localPeerID || srv.ID == pkt.PeerID || srv.ID == pkt.SenderID || srv.IP == remoteIP || len(appCfg.Servers) == 1 {
+		// Match strictly on the peer identity the caller's transport has
+		// authenticated. No IP-only or single-server wildcard matching: an
+		// unauthenticated sender must never be able to rewrite pins/keys.
+		if localPeerID != "" && srv.ID == localPeerID {
 			if pkt.CertPin != "" {
 				srv.RemoteCertPin = pkt.CertPin
 			}
@@ -1208,6 +1263,10 @@ func pushParitySyncOverMethod(peer ServerPeer, tc TunnelConfig, latencyMS int64)
 		return pushWebTransportParitySync(peer, tc, latencyMS)
 	case 18:
 		return pushHTTPLongPollingParitySync(peer, tc, latencyMS)
+	case 3:
+		return pushHTTP2ParitySync(peer, tc, latencyMS)
+	case 2:
+		return pushGRPCParitySync(peer, tc, latencyMS)
 	case 17:
 		return pushTLSOverTCPParitySync(peer, tc, latencyMS)
 	case 16:
@@ -1299,8 +1358,12 @@ func pushParitySyncOverMethod(peer ServerPeer, tc TunnelConfig, latencyMS int64)
 	rawPkt, _ := json.Marshal(pkt)
 	b64 := base64.StdEncoding.EncodeToString(rawPkt)
 
-	req := fmt.Sprintf("GET / HTTP/1.1\r\nHost: %s\r\nX-Sahand-Peer: %s\r\nX-Sahand-Time: %s\r\nX-Sahand-Sync: %s\r\n\r\n",
-		sni, peer.ID, buildMasterTimeHeader(), b64)
+	authLine, err := tunnelAuthHeaderLine(peer, tunnelSyncPurpose(b64))
+	if err != nil {
+		return false
+	}
+	req := fmt.Sprintf("GET / HTTP/1.1\r\nHost: %s\r\n%sX-Sahand-Time: %s\r\nX-Sahand-Sync: %s\r\n\r\n",
+		sni, authLine, buildMasterTimeHeader(), b64)
 	if _, err := conn.Write([]byte(req)); err != nil {
 		return false
 	}

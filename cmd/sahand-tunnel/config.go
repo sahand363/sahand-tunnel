@@ -413,32 +413,44 @@ var stableMethods = map[int]bool{
 
 func isExperimentalMethod(id int) bool { return !stableMethods[id] }
 
+// Method names are deliberately honest about what each driver does:
+//   - 05 and 07 are legacy aliases kept for config compatibility (05 behaves
+//     like 04 HTTP CONNECT; 07 is superseded by 17 TLS over TCP).
+//   - "(unencrypted)" methods (06, 11, 12, 14, 21) carry payload without their
+//     own encryption and are NOT suitable for cross-border use on their own.
+//   - 16 DNS Transport is disabled (Implemented=false): it is not a real DNS
+//     tunnel through recursive resolvers, so it is excluded from listeners,
+//     discovery, auto-selection and parity sync. Its code is kept.
+//   - 25 runs its own GRE + TLS carrier; FRP binaries can be installed from
+//     the panel but are not started by Sahand.
+//
+// Method IDs 1–27 are stable (config compatibility) and must not be renumbered.
 var methodCatalogue = []MethodCatalogueItem{
 	{1, "WSS", 95, "tcp", true, 28001, []string{"listen_port", "forward_ports", "sni", "ws_path", "speed_limit_mbps"}},
 	{2, "gRPC", 95, "tcp", true, 28002, []string{"listen_port", "forward_ports", "sni", "cert_pin", "stream_limit", "speed_limit_mbps"}},
 	{3, "HTTP/2", 90, "tcp", true, 28003, []string{"listen_port", "forward_ports", "sni", "heartbeat_sec", "speed_limit_mbps"}},
 	{4, "HTTP CONNECT", 76, "tcp", true, 28004, []string{"listen_port", "forward_ports", "sni", "speed_limit_mbps"}},
-	{5, "HTTPS Proxy", 82, "tcp", true, 28005, []string{"listen_port", "forward_ports", "sni", "speed_limit_mbps"}},
-	{6, "TCP Relay", 45, "tcp", true, 28006, []string{"listen_port", "forward_ports", "speed_limit_mbps"}},
-	{7, "TLS Stream", 88, "tcp", true, 28007, []string{"listen_port", "forward_ports", "sni", "cert_pin", "speed_limit_mbps"}},
+	{5, "HTTPS Proxy (legacy, same as HTTP CONNECT)", 82, "tcp", true, 28005, []string{"listen_port", "forward_ports", "sni", "speed_limit_mbps"}},
+	{6, "TCP Relay (unencrypted)", 45, "tcp", true, 28006, []string{"listen_port", "forward_ports", "speed_limit_mbps"}},
+	{7, "TLS Stream (legacy, use TLS over TCP)", 88, "tcp", true, 28007, []string{"listen_port", "forward_ports", "sni", "cert_pin", "speed_limit_mbps"}},
 	{8, "QUIC", 92, "tcp+udp", true, 28008, []string{"listen_port", "forward_ports", "sni", "cert_pin", "heartbeat_sec", "stream_limit", "speed_limit_mbps"}},
-	{9, "Rathole", 94, "tcp+udp", true, 28009, []string{"listen_port", "forward_ports", "heartbeat_sec", "speed_limit_mbps"}},
+	{9, "Rathole-style Reverse (Noise NK)", 94, "tcp+udp", true, 28009, []string{"listen_port", "forward_ports", "heartbeat_sec", "speed_limit_mbps"}},
 	{10, "Noise TCP Stealth", 97, "tcp+udp", true, 28010, []string{"listen_port", "forward_ports", "heartbeat_sec", "speed_limit_mbps"}},
-	{11, "Reverse TCP", 50, "tcp", true, 28011, []string{"listen_port", "forward_ports", "heartbeat_sec", "speed_limit_mbps"}},
-	{12, "SOCKS5", 60, "tcp+udp", true, 28012, []string{"listen_port", "forward_ports", "speed_limit_mbps"}},
+	{11, "Reverse TCP (unencrypted)", 50, "tcp", true, 28011, []string{"listen_port", "forward_ports", "heartbeat_sec", "speed_limit_mbps"}},
+	{12, "SOCKS5 (unencrypted)", 60, "tcp+udp", true, 28012, []string{"listen_port", "forward_ports", "speed_limit_mbps"}},
 	{13, "SSH Tunnel", 86, "tcp", true, 28013, []string{"listen_port", "forward_ports", "heartbeat_sec", "speed_limit_mbps"}},
-	{14, "Raw TCP", 35, "tcp", true, 28014, []string{"listen_port", "forward_ports", "speed_limit_mbps"}},
+	{14, "Raw TCP (unencrypted)", 35, "tcp", true, 28014, []string{"listen_port", "forward_ports", "speed_limit_mbps"}},
 	{15, "UDP Relay", 40, "udp", true, 28015, []string{"listen_port", "forward_ports", "speed_limit_mbps"}},
-	{16, "DNS Transport", 70, "tcp+udp", true, 28016, []string{"listen_port", "forward_ports", "sni", "speed_limit_mbps"}},
+	{16, "DNS Transport (disabled: not a real DNS tunnel)", 70, "tcp+udp", false, 28016, []string{"listen_port", "forward_ports", "sni", "speed_limit_mbps"}},
 	{17, "TLS over TCP", 84, "tcp", true, 28017, []string{"listen_port", "forward_ports", "sni", "speed_limit_mbps"}},
 	{18, "HTTP Long Polling", 72, "tcp", true, 28018, []string{"listen_port", "forward_ports", "sni", "ws_path", "speed_limit_mbps"}},
 	{19, "WebTransport", 93, "tcp+udp", true, 28019, []string{"listen_port", "forward_ports", "sni", "speed_limit_mbps"}},
 	{20, "mTLS Stream", 99, "tcp", true, 28020, []string{"listen_port", "forward_ports", "sni", "cert_pin", "speed_limit_mbps"}},
-	{21, "TCP Multiplex", 68, "tcp", true, 28021, []string{"listen_port", "forward_ports", "stream_limit", "speed_limit_mbps"}},
+	{21, "TCP Multiplex (unencrypted)", 68, "tcp", true, 28021, []string{"listen_port", "forward_ports", "stream_limit", "speed_limit_mbps"}},
 	{22, "WebSocket Multiplex", 89, "tcp", true, 28022, []string{"listen_port", "forward_ports", "sni", "ws_path", "stream_limit", "speed_limit_mbps"}},
 	{23, "HTTP Upgrade", 74, "tcp", true, 28023, []string{"listen_port", "forward_ports", "sni", "ws_path", "speed_limit_mbps"}},
 	{24, "SAHAND-RAW", 96, "tcp+udp", true, 28024, []string{"listen_port", "forward_ports", "raw_transport", "heartbeat_sec", "stream_limit", "speed_limit_mbps"}},
-	{25, "GRE + FRP", 91, "tcp+udp", true, 28025, []string{"listen_port", "forward_ports", "gre_frp", "heartbeat_sec", "stream_limit", "speed_limit_mbps"}},
+	{25, "GRE + TLS Carrier", 91, "tcp+udp", true, 28025, []string{"listen_port", "forward_ports", "gre_frp", "heartbeat_sec", "stream_limit", "speed_limit_mbps"}},
 	{26, "Spoof + WireGuard", 94, "tcp+udp", true, 28026, []string{"listen_port", "forward_ports", "spoof_wg", "heartbeat_sec", "stream_limit", "speed_limit_mbps"}},
 	{27, "Native Spoof Engine", 96, "tcp+udp", true, 28027, []string{"listen_port", "forward_ports", "spoof_native", "heartbeat_sec", "stream_limit", "speed_limit_mbps"}},
 	{28, "Custom TLS", 91, "tcp", false, 28028, []string{"listen_port", "forward_ports", "sni", "cert_pin"}},

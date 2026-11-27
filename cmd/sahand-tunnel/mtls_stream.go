@@ -21,7 +21,8 @@ import (
 )
 
 const (
-	mtlsALPN = "sahand-mtls-v1"
+	// Standard ALPN so the handshake looks like ordinary HTTPS/2.
+	mtlsALPN = "h2"
 
 	mtlsModeProbe      byte = 0x01
 	mtlsModeParitySync byte = 0x02

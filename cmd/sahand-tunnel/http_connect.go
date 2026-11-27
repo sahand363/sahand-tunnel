@@ -62,8 +62,16 @@ func probeHTTPConnect(peer ServerPeer, tc TunnelConfig, localNodeID string) Meth
 	}
 	defer tlsConn.Close()
 
-	req := fmt.Sprintf("CONNECT probe:%d HTTP/1.1\r\nHost: %s:443\r\nProxy-Connection: Keep-Alive\r\nX-Sahand-Peer: %s\r\nX-Sahand-Node: %s\r\nX-Target-Port: probe:%d\r\n\r\n",
-		tc.ListenPort, sni, peer.ID, localNodeID, tc.ListenPort)
+	authLine, err := tunnelAuthHeaderLine(peer, tunnelProbePurpose(strconv.Itoa(tc.ListenPort)))
+	if err != nil {
+		res.Success = false
+		res.ErrorReason = "Authentication failure"
+		return res
+	}
+	// Peer authentication rides in a standard Proxy-Authorization header
+	// (HMAC credential, see tunnel_auth.go); no product-specific headers.
+	req := fmt.Sprintf("CONNECT probe:%d HTTP/1.1\r\nHost: %s:443\r\nProxy-Connection: Keep-Alive\r\n%s\r\n",
+		tc.ListenPort, sni, authLine)
 
 	if _, err := tlsConn.Write([]byte(req)); err != nil {
 		res.Success = false
@@ -93,7 +101,7 @@ func probeHTTPConnect(peer ServerPeer, tc TunnelConfig, localNodeID string) Meth
 }
 
 func handleHTTPConnectProbeReply(conn net.Conn) {
-	_, _ = conn.Write([]byte("HTTP/1.1 200 Connection Established\r\nProxy-Agent: Sahand-Tunnel\r\n\r\n"))
+	_, _ = conn.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n"))
 }
 
 func handleHTTPConnectIncomingTraffic(conn net.Conn, br *bufio.Reader, tc TunnelConfig, targetPort string) {
@@ -105,7 +113,7 @@ func handleHTTPConnectIncomingTraffic(conn net.Conn, br *bufio.Reader, tc Tunnel
 	defer target.Close()
 	enableKeepAlive(target)
 
-	_, _ = conn.Write([]byte("HTTP/1.1 200 Connection Established\r\nProxy-Agent: Sahand-Tunnel\r\n\r\n"))
+	_, _ = conn.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n"))
 
 	if br.Buffered() > 0 {
 		buf := make([]byte, br.Buffered())
@@ -162,8 +170,12 @@ func forwardHTTPConnectTraffic(client net.Conn, peer ServerPeer, tc TunnelConfig
 	}
 	defer tlsConn.Close()
 
-	req := fmt.Sprintf("CONNECT 127.0.0.1:%s HTTP/1.1\r\nHost: %s:443\r\nProxy-Connection: Keep-Alive\r\nX-Sahand-Peer: %s\r\nX-Target-Port: %s\r\n\r\n",
-		targetPort, sni, peer.ID, targetPort)
+	authLine, err := tunnelAuthHeaderLine(peer, tunnelForwardPurpose(targetPort))
+	if err != nil {
+		return
+	}
+	req := fmt.Sprintf("CONNECT 127.0.0.1:%s HTTP/1.1\r\nHost: %s:443\r\nProxy-Connection: Keep-Alive\r\n%s\r\n",
+		targetPort, sni, authLine)
 
 	if _, err := tlsConn.Write([]byte(req)); err != nil {
 		return

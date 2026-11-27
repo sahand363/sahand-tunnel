@@ -34,8 +34,14 @@ func probeTCPRelay(peer ServerPeer, tc TunnelConfig, localNodeID string) MethodR
 	enableKeepAlive(rawConn)
 	_ = rawConn.SetDeadline(time.Now().Add(5 * time.Second))
 
-	req := fmt.Sprintf("RELAY probe:%d SAHAND/1.0\r\nX-Tunnel-Mode: tcp-relay\r\nX-Sahand-Peer: %s\r\nX-Sahand-Node: %s\r\nX-Target-Port: probe:%d\r\n\r\n",
-		tc.ListenPort, peer.ID, localNodeID, tc.ListenPort)
+	authLine, err := tunnelAuthHeaderLine(peer, tunnelProbePurpose(strconv.Itoa(tc.ListenPort)))
+	if err != nil {
+		res.Success = false
+		res.ErrorReason = "Authentication failure"
+		return res
+	}
+	req := fmt.Sprintf("RELAY probe:%d SAHAND/1.0\r\nX-Tunnel-Mode: tcp-relay\r\n%sX-Target-Port: probe:%d\r\n\r\n",
+		tc.ListenPort, authLine, tc.ListenPort)
 
 	if _, err := rawConn.Write([]byte(req)); err != nil {
 		res.Success = false
@@ -109,8 +115,12 @@ func forwardTCPRelayTraffic(client net.Conn, peer ServerPeer, tc TunnelConfig, t
 	defer rawConn.Close()
 	enableKeepAlive(rawConn)
 
-	req := fmt.Sprintf("RELAY 127.0.0.1:%s SAHAND/1.0\r\nX-Tunnel-Mode: tcp-relay\r\nX-Sahand-Peer: %s\r\nX-Target-Port: %s\r\n\r\n",
-		targetPort, peer.ID, targetPort)
+	authLine, err := tunnelAuthHeaderLine(peer, tunnelForwardPurpose(targetPort))
+	if err != nil {
+		return
+	}
+	req := fmt.Sprintf("RELAY 127.0.0.1:%s SAHAND/1.0\r\nX-Tunnel-Mode: tcp-relay\r\n%sX-Target-Port: %s\r\n\r\n",
+		targetPort, authLine, targetPort)
 
 	if _, err := rawConn.Write([]byte(req)); err != nil {
 		return

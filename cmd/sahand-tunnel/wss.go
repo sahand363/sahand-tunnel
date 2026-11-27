@@ -351,12 +351,12 @@ func parseExpectedPinBytes(rawPin string) ([]byte, error) {
 }
 
 // Explicitly validates the peer's leaf certificate when pinning is configured:
-// 1. Parses the X.509 certificate chain.
-// 2. Verifies NotBefore and NotAfter expiration bounds.
-// 3. Always verifies the certificate's SANs (DNSNames / IPAddresses) against the configured SNI.
-// 4. Verifies the SHA-256 certificate pin in constant time against any allowed pin for the peer.
-// 5. If self-issued, verifies the cryptographic self-signature directly over RawTBSCertificate
-//    (compatible with both IsCA: true and legacy IsCA: false self-signed certificates).
+//  1. Parses the X.509 certificate chain.
+//  2. Verifies NotBefore and NotAfter expiration bounds.
+//  3. Always verifies the certificate's SANs (DNSNames / IPAddresses) against the configured SNI.
+//  4. Verifies the SHA-256 certificate pin in constant time against any allowed pin for the peer.
+//  5. If self-issued, verifies the cryptographic self-signature directly over RawTBSCertificate
+//     (compatible with both IsCA: true and legacy IsCA: false self-signed certificates).
 func verifyWSSPinnedCertificate(rawCerts [][]byte, allowedPins [][]byte, sni string) error {
 	if len(rawCerts) == 0 {
 		return errors.New("no peer certificate presented")
@@ -422,11 +422,11 @@ func buildWSSRootCAPool(peerPKI *wssPeerPKI) *x509.CertPool {
 }
 
 // Builds the TLS client configuration for RFC 6455 WSS over HTTP/1.1:
-// - Restricts ALPN NextProtos to ["http/1.1"] so HTTP/2 is never negotiated.
-// - Unpinned mode: Uses standard X.509 certificate-chain, expiration, and hostname verification
-//   (InsecureSkipVerify: false) against SystemCertPool + appCfg.TLSCertPEM + the token-derived Pair CA.
-// - Pinned mode: Uses verifyWSSPinnedCertificate to enforce expiration, hostname/SAN verification,
-//   and constant-time SHA-256 pinning.
+//   - Restricts ALPN NextProtos to ["http/1.1"] so HTTP/2 is never negotiated.
+//   - Unpinned mode: Uses standard X.509 certificate-chain, expiration, and hostname verification
+//     (InsecureSkipVerify: false) against SystemCertPool + appCfg.TLSCertPEM + the token-derived Pair CA.
+//   - Pinned mode: Uses verifyWSSPinnedCertificate to enforce expiration, hostname/SAN verification,
+//     and constant-time SHA-256 pinning.
 func buildWSSClientTLSConfig(peer ServerPeer, tc TunnelConfig) (*tls.Config, error) {
 	sni := normalizeWSSSNI(tc.SNI)
 	explicitTunPin := strings.TrimSpace(tc.CertPin)

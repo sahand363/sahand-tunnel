@@ -156,6 +156,7 @@ func getOrDialSSHClient(peer ServerPeer, tc TunnelConfig, timeout time.Duration)
 	}
 
 	sshCfg := &ssh.ClientConfig{
+		Config:        openSSH96AlgorithmConfig(),
 		User:          peer.ID,
 		ClientVersion: sshClientVersionString,
 		Auth: []ssh.AuthMethod{
@@ -258,6 +259,7 @@ func handleIncomingSSHTunnelConn(rawConn net.Conn, peer ServerPeer, tc TunnelCon
 	expectedPubBytes := expectedClientSigner.PublicKey().Marshal()
 
 	srvCfg := &ssh.ServerConfig{
+		Config:        openSSH96AlgorithmConfig(),
 		ServerVersion: sshServerVersionString,
 		PublicKeyCallback: func(conn ssh.ConnMetadata, pubKey ssh.PublicKey) (*ssh.Permissions, error) {
 			if subtle.ConstantTimeCompare(pubKey.Marshal(), expectedPubBytes) != 1 {
@@ -605,4 +607,41 @@ func pipeSSHChannelAndTCP(sshChan ssh.Channel, tcpConn net.Conn, speedLimitMBps 
 	}()
 
 	wg.Wait()
+}
+
+// openSSH96AlgorithmConfig orders KEX/cipher/MAC proposals like OpenSSH 9.6p1's
+// defaults, restricted to what golang.org/x/crypto/ssh implements, so the
+// KEXINIT agrees with the "OpenSSH_9.6p1" banner. Not reproducible with
+// x/crypto: sntrup761x25519-sha512@openssh.com, diffie-hellman-group18-sha512,
+// umac-* and hmac-sha1-etm (they are simply absent from the lists).
+// mlkem768x25519-sha256 is intentionally left out: OpenSSH added it in 9.9.
+// curve25519-sha256@libssh.org is appended automatically by x/crypto right
+// after curve25519-sha256, matching OpenSSH's order.
+func openSSH96AlgorithmConfig() ssh.Config {
+	return ssh.Config{
+		KeyExchanges: []string{
+			ssh.KeyExchangeCurve25519,
+			ssh.KeyExchangeECDHP256,
+			ssh.KeyExchangeECDHP384,
+			ssh.KeyExchangeECDHP521,
+			ssh.KeyExchangeDHGEXSHA256,
+			ssh.KeyExchangeDH16SHA512,
+			ssh.KeyExchangeDH14SHA256,
+		},
+		Ciphers: []string{
+			ssh.CipherChaCha20Poly1305,
+			ssh.CipherAES128CTR,
+			ssh.CipherAES192CTR,
+			ssh.CipherAES256CTR,
+			ssh.CipherAES128GCM,
+			ssh.CipherAES256GCM,
+		},
+		MACs: []string{
+			ssh.HMACSHA256ETM,
+			ssh.HMACSHA512ETM,
+			ssh.HMACSHA256,
+			ssh.HMACSHA512,
+			ssh.HMACSHA1,
+		},
+	}
 }

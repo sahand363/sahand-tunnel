@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1e3a8a"/>
+      <stop offset="1" stop-color="#090d16"/>
+    </linearGradient>
+    <linearGradient id="mt" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3b82f6"/>
+      <stop offset="1" stop-color="#1e293b"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.85" r="0.7">
+      <stop offset="0" stop-color="#ecfeff"/>
+      <stop offset="0.45" stop-color="#22d3ee"/>
+      <stop offset="1" stop-color="#0e7490"/>
+    </radialGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <path d="M40 412 L176 210 L214 252 L282 120 L472 412 Z" fill="url(#mt)"/>
+  <path d="M282 120 L322 182 L300 172 L284 192 L262 166 L246 190 Z" fill="#e0f2fe"/>
+  <path d="M176 210 L196 240 L184 236 L174 250 L162 230 Z" fill="#e0f2fe" opacity="0.85"/>
+  <path d="M176 412 V346 a80 80 0 0 1 160 0 V412 Z" fill="#020617"/>
+  <path d="M198 412 V350 a58 58 0 0 1 116 0 V412 Z" fill="url(#glow)"/>
+  <rect x="40" y="408" width="432" height="8" rx="4" fill="#22d3ee" opacity="0.9"/>
+</svg>

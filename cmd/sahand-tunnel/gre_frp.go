@@ -2110,7 +2110,7 @@ func ExecuteGREFRPServiceAction(peerID string, action string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("Installed official FRP v%s (%s, %s)", officialFRPVersion, filepath.Base(frpsBin), filepath.Base(frpcBin)), nil
+		return fmt.Sprintf("Installed official FRP v%s binaries (%s, %s) and wrote frps/frpc configs; note: Sahand does not start FRP, Method 25 carries traffic over its own GRE + TLS carrier", officialFRPVersion, filepath.Base(frpsBin), filepath.Base(frpcBin)), nil
 
 	case "reapply_gre":
 		ok, status := applyLinuxGREInterface(*peer, *tc, role)
@@ -2121,7 +2121,7 @@ func ExecuteGREFRPServiceAction(peerID string, action string) (string, error) {
 
 	case "restart":
 		syncServerListeners(*peer)
-		return "GRE + FRP runtime and listeners restarted", nil
+		return "GRE + TLS carrier runtime and listeners restarted", nil
 
 	case "uninstall":
 		stopGREFRPPeerResources(peerID)

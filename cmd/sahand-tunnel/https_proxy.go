@@ -62,8 +62,14 @@ func probeHTTPSProxy(peer ServerPeer, tc TunnelConfig, localNodeID string) Metho
 	}
 	defer tlsConn.Close()
 
-	req := fmt.Sprintf("POST /proxy/v1/session HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0\r\nContent-Type: application/octet-stream\r\nX-Forwarded-Proto: https\r\nX-Tunnel-Mode: https-proxy\r\nX-Sahand-Peer: %s\r\nX-Sahand-Node: %s\r\nX-Target-Port: probe:%d\r\n\r\n",
-		sni, peer.ID, localNodeID, tc.ListenPort)
+	authLine, err := tunnelAuthHeaderLine(peer, tunnelProbePurpose(strconv.Itoa(tc.ListenPort)))
+	if err != nil {
+		res.Success = false
+		res.ErrorReason = "Authentication failure"
+		return res
+	}
+	req := fmt.Sprintf("POST /proxy/v1/session HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0\r\nContent-Type: application/octet-stream\r\nX-Forwarded-Proto: https\r\nX-Tunnel-Mode: https-proxy\r\n%sX-Target-Port: probe:%d\r\n\r\n",
+		sni, authLine, tc.ListenPort)
 
 	if _, err := tlsConn.Write([]byte(req)); err != nil {
 		res.Success = false
@@ -162,8 +168,12 @@ func forwardHTTPSProxyTraffic(client net.Conn, peer ServerPeer, tc TunnelConfig,
 	}
 	defer tlsConn.Close()
 
-	req := fmt.Sprintf("POST /proxy/v1/session HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0\r\nContent-Type: application/octet-stream\r\nX-Forwarded-Proto: https\r\nX-Tunnel-Mode: https-proxy\r\nX-Sahand-Peer: %s\r\nX-Target-Port: %s\r\n\r\n",
-		sni, peer.ID, targetPort)
+	authLine, err := tunnelAuthHeaderLine(peer, tunnelForwardPurpose(targetPort))
+	if err != nil {
+		return
+	}
+	req := fmt.Sprintf("POST /proxy/v1/session HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0\r\nContent-Type: application/octet-stream\r\nX-Forwarded-Proto: https\r\nX-Tunnel-Mode: https-proxy\r\n%sX-Target-Port: %s\r\n\r\n",
+		sni, authLine, targetPort)
 
 	if _, err := tlsConn.Write([]byte(req)); err != nil {
 		return

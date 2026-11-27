@@ -1,4 +1,8 @@
-# 🛡️ Sahand Tunnel (`sahand-tunnel`)
+<p align="center">
+  <img src="docs/logo.svg" alt="Sahand Tunnel" width="140" />
+</p>
+
+<h1 align="center">Sahand Tunnel (<code>sahand-tunnel</code>)</h1>
 
 این پروژه با هدف فعالیت در محیط‌های شبکه‌ای دارای اختلال، محدودیت و فیلترینگ طراحی شده است. Sahand Tunnel یک **سرور ورودی (Master / ایران)** را با استفاده از یک توکن رمزنگاری‌شده با پیشوند `st1.` به یک یا چند **سرور خروجی (Agent / خارج)** متصل می‌کند.
 
@@ -177,33 +181,37 @@ Sahand Tunnel از ۲۷ روش انتقال با معماری‌ها و ویژگ
 | شناسه | نام روش انتقال | پورت پیش‌فرض | وضعیت | نوع ترافیک | معماری پروتکل و رمزنگاری |
 |---|---|---|---|---|---|
 | **01** | **WSS** | `28001` | `Stable` | `TCP` | WebSocket مطابق استاندارد **RFC 6455** روی TLS 1.2/1.3، با `ALPN: http/1.1`، فریم‌های باینری، Ping/Pong برای حفظ اتصال و Certificate Pinning مبتنی بر SHA-256 |
-| **02** | **gRPC** | `28002` | `Stable` | `TCP` | انتقال جریانی gRPC با فریم‌بندی HTTP/2 روی TLS و پیام‌های باینری دارای طول مشخص |
-| **03** | **HTTP/2** | `28003` | `Experimental` | `TCP` | جریان‌های باینری چندگانه و Multiplex شده بر بستر HTTP/2 و TLS |
+| **02** | **gRPC** | `28002` | `Stable` | `TCP` | gRPC واقعی (`google.golang.org/grpc`) روی TLS با سرور مستقل روی پورت خود روش؛ هر اتصال TCP یک جریان دوطرفه‌ی `/tun.Stream/Tun`، احراز هویت با توکن Bearer مشتق از کلید جفت‌سازی (HMAC + nonce یک‌بارمصرف) و فقط پورت‌های Forwarding مجاز |
+| **03** | **HTTP/2** | `28003` | `Experimental` | `TCP` | HTTP/2 واقعی (`golang.org/x/net/http2`) روی TLS با سرور مستقل روی پورت خود روش؛ هر اتصال TCP یک درخواست تمام‌دوطرفه‌ی `POST /api/v1/stream` (Multiplex روی یک اتصال)، احراز هویت با توکن Bearer و فقط پورت‌های Forwarding مجاز |
 | **04** | **HTTP CONNECT** | `28004` | `Experimental` | `TCP` | تونل‌سازی با متد `CONNECT` مطابق RFC 9110 روی TLS |
-| **05** | **HTTPS Proxy** | `28005` | `Experimental` | `TCP` | انتقال جریان داده از طریق یک حامل HTTPS Proxy روی TLS |
-| **06** | **TCP Relay** | `28006` | `Experimental` | `TCP` | انتقال مستقیم TCP با ساختار سبک |
-| **07** | **TLS Stream** | `28007` | `Experimental` | `TCP` | جریان ارتباطی پایدار و رمزنگاری‌شده با TLS 1.3 و Certificate Pinning |
+| **05** | **HTTPS Proxy (legacy, same as HTTP CONNECT)** | `28005` | `Experimental` | `TCP` | نام قدیمی و هم‌ارز روش 04؛ فقط برای سازگاری با پیکربندی‌های قبلی نگه داشته شده است. به‌جای آن از 04 استفاده کنید |
+| **06** | **TCP Relay (unencrypted)** | `28006` | `Experimental` | `TCP` | انتقال مستقیم TCP بدون رمزنگاری؛ برای عبور از مرز (cross-border) مناسب نیست |
+| **07** | **TLS Stream (legacy, use TLS over TCP)** | `28007` | `Experimental` | `TCP` | روش قدیمی جریان TLS با Certificate Pinning؛ به‌جای آن از 17 TLS over TCP استفاده کنید |
 | **08** | **QUIC** | `28008` | `Stable` | `TCP+UDP` | پروتکل QUIC مطابق **RFC 9000** روی UDP، همراه با TLS 1.3، جریان‌های چندگانه و دیتاگرام‌های UDP مطابق RFC 9221 |
-| **09** | **Rathole** | `28009` | `Experimental` | `TCP+UDP` | انتقال رمزنگاری‌شده مبتنی بر `Noise_NK_25519_ChaChaPoly_BLAKE2s` همراه با کانال کنترلی معکوس |
+| **09** | **Rathole-style Reverse (Noise NK)** | `28009` | `Experimental` | `TCP+UDP` | پیاده‌سازی داخلی به سبک Rathole (خود برنامه‌ی rathole اجرا نمی‌شود) با `Noise_NK_25519_ChaChaPoly_BLAKE2s` و کانال کنترلی معکوس |
 | **10** | **Noise TCP Stealth** | `28010` | `Stable` | `TCP+UDP` | پروتکل `Noise_IK_25519_ChaChaPoly_BLAKE2s` همراه با مبهم‌سازی طول فریم‌ها |
-| **11** | **Reverse TCP** | `28011` | `Stable` | `TCP` | ایجاد مجموعه‌ای از سوکت‌های TCP معکوس و آماده‌به‌کار با آغاز اتصال از سمت Agent |
-| **12** | **SOCKS5** | `28012` | `Experimental` | `TCP+UDP` | پروتکل SOCKS5 احراز هویت‌شده مطابق **RFC 1928 و RFC 1929** با پشتیبانی از `CONNECT` و `UDP ASSOCIATE` |
+| **11** | **Reverse TCP (unencrypted)** | `28011` | `Stable` | `TCP` | مجموعه‌ای از سوکت‌های TCP معکوس با آغاز اتصال از سمت Agent؛ دست‌دهی با HMAC احراز می‌شود ولی داده رمزنگاری نمی‌شود و برای عبور از مرز مناسب نیست |
+| **12** | **SOCKS5 (unencrypted)** | `28012` | `Experimental` | `TCP+UDP` | SOCKS5 احراز هویت‌شده مطابق **RFC 1928 و RFC 1929** با `CONNECT` و `UDP ASSOCIATE`؛ بدون رمزنگاری و نامناسب برای عبور از مرز |
 | **13** | **SSH Tunnel** | `28013` | `Experimental` | `TCP` | انتقال رمزنگاری‌شده SSH-2 مطابق **RFC 4251–4254** با استفاده از کانال‌های `direct-tcpip` |
-| **14** | **Raw TCP** | `28014` | `Experimental` | `TCP` | ارتباط باینری بدون پیشوند متنی ASCII و انتقال مستقیم جریان TCP بدون فریم‌بندی |
+| **14** | **Raw TCP (unencrypted)** | `28014` | `Experimental` | `TCP` | ارتباط باینری بدون فریم‌بندی و بدون رمزنگاری؛ برای عبور از مرز مناسب نیست |
 | **15** | **UDP Relay** | `28015` | `Experimental` | `UDP` | انتقال دیتاگرام‌های UDP باینری با احراز هویت و یک حامل جریانی مکمل |
-| **16** | **DNS Transport** | `28016` | `Experimental` | `TCP+UDP` | انتقال DNS بر اساس **RFC 1035** با پشتیبانی از UDP DNS و TCP DNS مطابق بخش 4.2.2 و کدگذاری Wire Format |
+| **16** | **DNS Transport (disabled: not a real DNS tunnel)** | `28016` | `Disabled` | `TCP+UDP` | غیرفعال: این روش یک تونل DNS واقعی از طریق Resolverها نیست. از کشف خودکار، انتخاب خودکار و راه‌اندازی Listener کنار گذاشته شده است؛ کد آن حفظ شده است |
 | **17** | **TLS over TCP** | `28017` | `Experimental` | `TCP` | انتقال TLS احراز هویت‌شده در لایه Record روی TCP |
-| **18** | **HTTP Long Polling** | `28018` | `Experimental` | `TCP` | حامل انتقال HTTP/1.1 با ساختار دوکاناله و استفاده از `text/event-stream` |
+| **18** | **HTTP Long Polling** | `28018` | `Experimental` | `TCP` | Long Polling به سبک packet-up روی TLS (HTTP/1.1 یا h2): بالارو با درخواست‌های `POST` شماره‌دار و بازچینی ترتیب، پایین‌رو با `GET`های نگه‌داشته؛ هر درخواست یک پاسخ کامل است و از CDN/پراکسی معکوس عبور می‌کند. احراز هویت با توکن باز کردن نشست و MAC هر درخواست |
 | **19** | **WebTransport** | `28019` | `Experimental` | `TCP+UDP` | WebTransport مبتنی بر HTTP/3 Extended CONNECT روی QUIC و TLS 1.3، همراه با مسیر جایگزین |
 | **20** | **mTLS Stream** | `28020` | `Stable` | `TCP` | احراز هویت متقابل TLS 1.3 مطابق **RFC 8446** با گواهی‌های X.509 و `RequireAndVerifyClientCert` بر پایه PKI جفت‌شده Ed25519 |
-| **21** | **TCP Multiplex** | `28021` | `Experimental` | `TCP` | Multiplexer جریان باینری به سبک Yamux با پیام‌های `StreamOpen`، `Data`، `Ping` و `FIN` روی یک سوکت TCP |
+| **21** | **TCP Multiplex (unencrypted)** | `28021` | `Experimental` | `TCP` | Multiplexer به سبک Yamux روی یک سوکت TCP، بدون رمزنگاری؛ برای عبور از مرز مناسب نیست |
 | **22** | **WebSocket Multiplex** | `28022` | `Experimental` | `TCP` | اتصال WebSocket باینری مطابق RFC 6455 با قابلیت انتقال چند جریان مستقل |
 | **23** | **HTTP Upgrade** | `28023` | `Experimental` | `TCP` | مطابق **RFC 9110 Section 7.8** و Xray `httpupgrade`؛ استفاده از پاسخ `101 Switching Protocols` و سپس جریان باینری بدون فریم‌بندی |
 | **24** | **SAHAND-RAW** | `28024` | `Stable` | `TCP+UDP` | موتور انتقال Raw Packet با هدرهای TCP مطابق RFC 793، محاسبه Checksum مطابق RFC 1071، رمزنگاری X25519 و ChaCha20-Poly1305 AEAD، محافظت Anti-Replay با پنجره ۶۴ بسته، ARQ و Stream Multiplexing؛ با Backendهای `raw_ip`، `udp` و `auto` |
-| **25** | **GRE + FRP** | `28025` | `Experimental` | `TCP+UDP` | تونل GRE بین دو سرور همراه با FRP و حامل TLS با Certificate Pinning؛ در صورت در دسترس نبودن GRE به IP عمومی برمی‌گردد |
+| **25** | **GRE + TLS Carrier** | `28025` | `Experimental` | `TCP+UDP` | تونل GRE بین دو سرور همراه با حامل TLS داخلی با Certificate Pinning؛ در صورت در دسترس نبودن GRE به IP عمومی برمی‌گردد. FRP اجرا نمی‌شود (نصب باینری FRP از پنل اختیاری است) |
 | **26** | **Spoof + WireGuard** | `28026` | `Experimental` | `TCP+UDP` | WireGuard روی هسته‌ی Spoof Tunnel با IP مبدأ جعلی؛ نیاز به دیتاسنتری دارد که فیلتر BCP38 نداشته باشد |
 | **27** | **Native Spoof Engine** | `28027` | `Experimental` | `TCP+UDP` | موتور Spoof داخلی با رمزنگاری ChaCha20-Poly1305 و Anti-Replay |
 | **28–30** | *Reserved Slots* | `28028–28030` | — | — | جایگاه‌های رزروشده برای افزودن درایورهای انتقال جدید در نسخه‌های آینده |
+
+> **امنیت:** روش‌های 02 تا 08 روی یک Listener مشترک اجرا می‌شوند. هر درخواست (Sync، Probe و انتقال ترافیک) باید با HMAC مشتق‌شده از رمز جفت‌سازی توکن `st1.` (همراه با Timestamp و Nonce یک‌بارمصرف) احراز هویت شود و فقط پورت‌های فهرست‌شده در **Forwarding Ports** قابل انتقال هستند. Agent و Master باید هر دو به این نسخه به‌روزرسانی شوند.
+
+> **روش‌های بدون رمزنگاری:** روش‌های 06، 11، 12، 14 و 21 داده را رمزنگاری نمی‌کنند و برای عبور از مرز مناسب نیستند.
 
 > **توجه:** روش‌های `Stable` تست خودکار دارند یا بر طراحی‌های شناخته‌شده و پرکاربرد تکیه می‌کنند. روش‌های `Experimental` هنوز روی شبکه‌های واقعی ایران (ایرانسل، همراه اول، مخابرات) به‌طور کامل اعتبارسنجی نشده‌اند و برای سرویس اصلی توصیه نمی‌شوند. روش‌های Spoof پیش‌فرض خاموش‌اند؛ بسیاری از دیتاسنترها بسته با IP جعلی را فیلتر می‌کنند و ممکن است سرور شما را مسدود کنند.
 
