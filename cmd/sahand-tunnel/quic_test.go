@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"strconv"
 	"sync"
@@ -21,7 +22,18 @@ import (
 func setupQUICTestEnvironment(t *testing.T, quicPort int, forwardPorts string, speedLimit string) (ServerPeer, TunnelConfig, func()) {
 	t.Helper()
 
-	t.Setenv("SAHAND_CONFIG", filepath.Join(t.TempDir(), "config.json"))
+	// Not t.TempDir(): the QUIC probe handler persists the config
+	// (markPeerConnectedInbound) right after its last echo, which can race the
+	// test's end and make TempDir's strict cleanup fail ("directory not empty").
+	cfgDir, err := os.MkdirTemp("", "sahand-quic-test-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() {
+		time.Sleep(100 * time.Millisecond)
+		_ = os.RemoveAll(cfgDir)
+	})
+	t.Setenv("SAHAND_CONFIG", filepath.Join(cfgDir, "config.json"))
 
 	certPEM, keyPEM, pin, err := generateSelfSignedCert()
 	if err != nil {

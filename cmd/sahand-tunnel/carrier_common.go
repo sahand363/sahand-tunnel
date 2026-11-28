@@ -15,7 +15,9 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -292,4 +294,38 @@ func carrierHandleSync(boundPeer ServerPeer, remoteHost string, pkt SyncPacket) 
 		return SyncResponse{}, errors.New("forged peer identity in sync payload")
 	}
 	return processIncomingSync(boundPeer.ID, remoteHost, pkt), nil
+}
+
+// handleWebTransportParitySyncStream serves one length-prefixed parity sync
+// exchange ([u32 len][JSON SyncPacket] -> [u32 len][JSON SyncResponse]) on an
+// already-authenticated stream. Despite the historical name it is not
+// WebTransport-specific (method 19 no longer uses it): the multiplex, raw,
+// GRE/FRP, spoof and Noise carriers call it with the peer ID their own
+// handshake authenticated.
+func handleWebTransportParitySyncStream(rw io.ReadWriter, effectivePeerID, remoteHost string) {
+	var lenBuf [4]byte
+	if _, err := io.ReadFull(rw, lenBuf[:]); err != nil {
+		return
+	}
+	pktLen := binary.BigEndian.Uint32(lenBuf[:])
+	if pktLen == 0 || pktLen > 256*1024 {
+		return
+	}
+	rawPkt := make([]byte, pktLen)
+	if _, err := io.ReadFull(rw, rawPkt); err != nil {
+		return
+	}
+	var pkt SyncPacket
+	if json.Unmarshal(rawPkt, &pkt) != nil {
+		return
+	}
+
+	resp := processIncomingSync(effectivePeerID, remoteHost, pkt)
+	respBytes, err := json.Marshal(resp)
+	if err != nil {
+		return
+	}
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(respBytes)))
+	_, _ = rw.Write(lenBuf[:])
+	_, _ = rw.Write(respBytes)
 }

@@ -213,12 +213,14 @@ func stopAllServerListeners(peerID string) {
 	stopUDPRelayPeerResources(peerID)
 	stopDNSTransportPeerResources(peerID)
 	stopWebTransportPeerResources(peerID)
+	stopHysteriaPeerResources(peerID)
 	stopTCPMultiplexPeerResources(peerID)
 	stopWSMultiplexPeerResources(peerID)
 	stopSahandRawPeerResources(peerID)
 	stopGREFRPPeerResources(peerID)
 	stopSpoofWGPeerResources(peerID)
 	stopSpoofNativePeerResources(peerID)
+	stopAnyTLSPeerResources(peerID)
 
 	engineMu.Lock()
 	defer engineMu.Unlock()
@@ -430,7 +432,7 @@ func syncServerListeners(peer ServerPeer) {
 			continue
 		}
 
-		// Method 19 (WebTransport): Genuine QUIC H3 Extended CONNECT + TLS 1.3 Fallback
+		// Method 19 (WebTransport): WebTransport over HTTP/3 (Extended CONNECT) on UDP + HTTP/2-over-TLS fallback on TCP
 		if tc.ID == 19 {
 			uConn, tLn := startWebTransportServer(peer, tc)
 			if uConn != nil {
@@ -450,6 +452,23 @@ func syncServerListeners(peer ServerPeer) {
 						if udpEntry := startWebTransportUDPEntryForwarder(peer, tc, targetPort); udpEntry != nil {
 							boundUDP = append(boundUDP, udpEntry)
 						}
+					}
+				}
+			}
+			continue
+		}
+
+		// Method 29 (Hysteria2-style QUIC): HTTP/3 auth + Salamander over UDP (EXPERIMENTAL)
+		if tc.ID == 29 {
+			if pc, err := startHysteriaServer(peer, tc); err == nil {
+				boundUDP = append(boundUDP, pc)
+			}
+			if tc.Enabled && peer.IP != "" && bindEntries {
+				for _, fp := range parsePortList(tc.ForwardPorts) {
+					targetPort := fp
+					if entryLn, err := net.Listen("tcp", "0.0.0.0:"+targetPort); err == nil {
+						bound = append(bound, entryLn)
+						go acceptTrafficEntryLoop(entryLn, peer, tc, targetPort)
 					}
 				}
 			}
@@ -494,7 +513,7 @@ func syncServerListeners(peer ServerPeer) {
 			continue
 		}
 
-		// Method 16 (DNS Transport): Genuine RFC 1035 UDP DNS + TCP DNS (Section 4.2.2)
+		// Method 16 (DNS Tunnel): dnstt-style authoritative DNS server (UDP+TCP) carrying KCP+smux
 		if tc.ID == 16 {
 			uConn, tLn := startDNSTransportServer(peer, tc)
 			if uConn != nil {
@@ -675,6 +694,24 @@ func syncServerListeners(peer ServerPeer) {
 			continue
 		}
 
+		// Method 28 (REALITY, experimental): xtls/reality server on its own port;
+		// unauthenticated connections are forwarded to reality_dest.
+		if tc.ID == 28 {
+			if ln, err := startRealityServerListener(peer, tc); err == nil {
+				bound = append(bound, ln)
+			}
+			if tc.Enabled && peer.IP != "" && bindEntries {
+				for _, fp := range parsePortList(tc.ForwardPorts) {
+					targetPort := fp
+					if entryLn, err := net.Listen("tcp", "0.0.0.0:"+targetPort); err == nil {
+						bound = append(bound, entryLn)
+						go acceptTrafficEntryLoop(entryLn, peer, tc, targetPort)
+					}
+				}
+			}
+			continue
+		}
+
 		// Method 02 (gRPC) and Method 03 (HTTP/2): real protocol servers on the
 		// method's own port (google.golang.org/grpc, golang.org/x/net/http2).
 		if tc.ID == 2 || tc.ID == 3 {
@@ -699,6 +736,12 @@ func syncServerListeners(peer ServerPeer) {
 					}
 				}
 			}
+			continue
+		}
+
+		// Method 30 (AnyTLS-style padded TLS): own listener + entry ports, see anytls.go.
+		if tc.ID == 30 {
+			bound = append(bound, startAnyTLSPeerListeners(peer, tc, bindEntries)...)
 			continue
 		}
 
@@ -956,6 +999,8 @@ func handleTrafficEntryClient(client net.Conn, peer ServerPeer, tc TunnelConfig,
 		forwardHTTPLongPollingTraffic(client, peer, tc, targetPort)
 	case 19:
 		forwardWebTransportTraffic(client, peer, tc, targetPort)
+	case 29:
+		forwardHysteriaTraffic(client, peer, tc, targetPort)
 	case 20:
 		forwardMTLSStreamTraffic(client, peer, tc, targetPort)
 	case 21:
@@ -972,6 +1017,10 @@ func handleTrafficEntryClient(client net.Conn, peer ServerPeer, tc TunnelConfig,
 		forwardSpoofWGTraffic(client, peer, tc, targetPort)
 	case 27:
 		forwardSpoofNativeTraffic(client, peer, tc, targetPort)
+	case 28:
+		forwardRealityTraffic(client, peer, tc, targetPort)
+	case 30:
+		forwardAnyTLSTraffic(client, peer, tc, targetPort)
 	default:
 		forwardWSSTraffic(client, peer, tc, targetPort)
 	}
@@ -1215,6 +1264,8 @@ func probeSingleMethod(peer ServerPeer, tc TunnelConfig) MethodResult {
 		res = probeHTTPLongPolling(peer, tc, localNodeID)
 	case 19:
 		res = probeWebTransport(peer, tc, localNodeID)
+	case 29:
+		res = probeHysteria(peer, tc, localNodeID)
 	case 20:
 		res = probeMTLSStream(peer, tc, localNodeID)
 	case 21:
@@ -1231,6 +1282,10 @@ func probeSingleMethod(peer ServerPeer, tc TunnelConfig) MethodResult {
 		res = probeSpoofWG(peer, tc, localNodeID)
 	case 27:
 		res = probeSpoofNative(peer, tc, localNodeID)
+	case 28:
+		res = probeReality(peer, tc, localNodeID)
+	case 30:
+		res = probeAnyTLS(peer, tc, localNodeID)
 	default:
 		res.Success = false
 		res.ErrorReason = "Driver not implemented"
@@ -1241,6 +1296,10 @@ func probeSingleMethod(peer ServerPeer, tc TunnelConfig) MethodResult {
 
 func pushParitySyncOverMethod(peer ServerPeer, tc TunnelConfig, latencyMS int64) bool {
 	switch tc.ID {
+	case 28:
+		return pushRealityParitySync(peer, tc, latencyMS)
+	case 30:
+		return pushAnyTLSParitySync(peer, tc, latencyMS)
 	case 27:
 		return pushSpoofNativeParitySync(peer, tc, latencyMS)
 	case 26:
@@ -1261,6 +1320,8 @@ func pushParitySyncOverMethod(peer ServerPeer, tc TunnelConfig, latencyMS int64)
 		return pushMTLSStreamParitySync(peer, tc, latencyMS)
 	case 19:
 		return pushWebTransportParitySync(peer, tc, latencyMS)
+	case 29:
+		return pushHysteriaParitySync(peer, tc, latencyMS)
 	case 18:
 		return pushHTTPLongPollingParitySync(peer, tc, latencyMS)
 	case 3:
@@ -1429,11 +1490,17 @@ func applySyncResponseToPeer(peerID string, resp SyncResponse) {
 }
 
 func sortedTunnelIndices(tunnels []TunnelConfig) []int {
-	order := make([]int, len(tunnels))
+	order := make([]int, 0, len(tunnels))
 	for i := range tunnels {
-		order[i] = i
+		if isDNSLastResort(tunnels[i].ID) && !tunnels[i].Enabled {
+			continue // last-resort transport: only auto-selected when explicitly enabled
+		}
+		order = append(order, i)
 	}
 	sort.SliceStable(order, func(i, j int) bool {
+		if li, lj := isDNSLastResort(tunnels[order[i]].ID), isDNSLastResort(tunnels[order[j]].ID); li != lj {
+			return lj // last-resort transports are tried after every other method
+		}
 		if tunnels[order[i]].Security != tunnels[order[j]].Security {
 			return tunnels[order[i]].Security > tunnels[order[j]].Security
 		}

@@ -389,9 +389,17 @@ func (s *h2ClientStream) Close() error {
 
 // dialHTTP2Stream opens an authenticated full-duplex stream to targetPort.
 func dialHTTP2Stream(tr *http2.Transport, p ServerPeer, tc TunnelConfig, targetPort string) (*h2ClientStream, error) {
+	return h2OpenStream(tr, func(ctx context.Context, body io.Reader) (*http.Request, error) {
+		return h2NewRequest(ctx, p, tc, h2RouteTCP+targetPort, body)
+	})
+}
+
+// h2OpenStream runs one full-duplex POST built by newReq (also used by the
+// method 19 TCP fallback, which has its own path and auth label).
+func h2OpenStream(tr *http2.Transport, newReq func(ctx context.Context, body io.Reader) (*http.Request, error)) (*h2ClientStream, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	pr, pw := io.Pipe()
-	req, err := h2NewRequest(ctx, p, tc, h2RouteTCP+targetPort, pr)
+	req, err := newReq(ctx, pr)
 	if err != nil {
 		cancel()
 		return nil, err

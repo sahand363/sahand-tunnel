@@ -273,8 +273,12 @@ type TunnelConfig struct {
 	ListenPort     int                `json:"listen_port"`
 	ForwardPorts   string             `json:"forward_ports"`
 	SNI            string             `json:"sni,omitempty"`
+	DNSDomain      string             `json:"dns_domain,omitempty"`
+	DNSResolver    string             `json:"dns_resolver,omitempty"`
 	WSPath         string             `json:"ws_path,omitempty"`
 	CertPin        string             `json:"cert_pin,omitempty"`
+	RealityDest    string             `json:"reality_dest,omitempty"`
+	RealitySNI     string             `json:"reality_sni,omitempty"`
 	RawTransport   string             `json:"raw_transport,omitempty"`
 	GREFRP         *GREFRPConfig      `json:"gre_frp,omitempty"`
 	SpoofWG        *SpoofWGConfig     `json:"spoof_wg,omitempty"`
@@ -282,6 +286,11 @@ type TunnelConfig struct {
 	HeartbeatSec   int                `json:"heartbeat_sec,omitempty"`
 	StreamLimit    int                `json:"stream_limit,omitempty"`
 	SpeedLimitMBps string             `json:"speed_limit_mbps"`
+	Hy2UpMbps      int                `json:"hy2_up_mbps,omitempty"`    // method 29: dialer upload Mbps (0 = unshaped)
+	Hy2DownMbps    int                `json:"hy2_down_mbps,omitempty"`  // method 29: dialer download Mbps (0 = unshaped)
+	Hy2Obfs        string             `json:"hy2_obfs,omitempty"`       // method 29: "salamander" (default) | "none"
+	Hy2PortHop     string             `json:"hy2_port_hop,omitempty"`   // method 29: optional hop ports, e.g. "28100-28200"
+	AnyTLSPadding  string             `json:"anytls_padding,omitempty"` // method 30 padding scheme (AnyTLS syntax)
 	LastDiscovery  MethodResult       `json:"last_discovery"`
 }
 
@@ -418,9 +427,9 @@ func isExperimentalMethod(id int) bool { return !stableMethods[id] }
 //     like 04 HTTP CONNECT; 07 is superseded by 17 TLS over TCP).
 //   - "(unencrypted)" methods (06, 11, 12, 14, 21) carry payload without their
 //     own encryption and are NOT suitable for cross-border use on their own.
-//   - 16 DNS Transport is disabled (Implemented=false): it is not a real DNS
-//     tunnel through recursive resolvers, so it is excluded from listeners,
-//     discovery, auto-selection and parity sync. Its code is kept.
+//   - 16 is a real dnstt-style DNS tunnel (KCP+smux over TXT queries through a
+//     recursive resolver). It is slow, so it is a last resort: excluded from
+//     automatic selection unless the operator enables it (isDNSLastResort).
 //   - 25 runs its own GRE + TLS carrier; FRP binaries can be installed from
 //     the panel but are not started by Sahand.
 //
@@ -441,10 +450,10 @@ var methodCatalogue = []MethodCatalogueItem{
 	{13, "SSH Tunnel", 86, "tcp", true, 28013, []string{"listen_port", "forward_ports", "heartbeat_sec", "speed_limit_mbps"}},
 	{14, "Raw TCP (unencrypted)", 35, "tcp", true, 28014, []string{"listen_port", "forward_ports", "speed_limit_mbps"}},
 	{15, "UDP Relay", 40, "udp", true, 28015, []string{"listen_port", "forward_ports", "speed_limit_mbps"}},
-	{16, "DNS Transport (disabled: not a real DNS tunnel)", 70, "tcp+udp", false, 28016, []string{"listen_port", "forward_ports", "sni", "speed_limit_mbps"}},
+	{16, "DNS Tunnel (dnstt-style, slow)", 70, "tcp", true, 28016, []string{"listen_port", "forward_ports", "dns_domain", "dns_resolver", "speed_limit_mbps"}},
 	{17, "TLS over TCP", 84, "tcp", true, 28017, []string{"listen_port", "forward_ports", "sni", "speed_limit_mbps"}},
 	{18, "HTTP Long Polling", 72, "tcp", true, 28018, []string{"listen_port", "forward_ports", "sni", "ws_path", "speed_limit_mbps"}},
-	{19, "WebTransport", 93, "tcp+udp", true, 28019, []string{"listen_port", "forward_ports", "sni", "speed_limit_mbps"}},
+	{19, "WebTransport", 93, "tcp+udp", true, 28019, []string{"listen_port", "forward_ports", "sni", "ws_path", "speed_limit_mbps"}},
 	{20, "mTLS Stream", 99, "tcp", true, 28020, []string{"listen_port", "forward_ports", "sni", "cert_pin", "speed_limit_mbps"}},
 	{21, "TCP Multiplex (unencrypted)", 68, "tcp", true, 28021, []string{"listen_port", "forward_ports", "stream_limit", "speed_limit_mbps"}},
 	{22, "WebSocket Multiplex", 89, "tcp", true, 28022, []string{"listen_port", "forward_ports", "sni", "ws_path", "stream_limit", "speed_limit_mbps"}},
@@ -453,9 +462,9 @@ var methodCatalogue = []MethodCatalogueItem{
 	{25, "GRE + TLS Carrier", 91, "tcp+udp", true, 28025, []string{"listen_port", "forward_ports", "gre_frp", "heartbeat_sec", "stream_limit", "speed_limit_mbps"}},
 	{26, "Spoof + WireGuard", 94, "tcp+udp", true, 28026, []string{"listen_port", "forward_ports", "spoof_wg", "heartbeat_sec", "stream_limit", "speed_limit_mbps"}},
 	{27, "Native Spoof Engine", 96, "tcp+udp", true, 28027, []string{"listen_port", "forward_ports", "spoof_native", "heartbeat_sec", "stream_limit", "speed_limit_mbps"}},
-	{28, "Custom TLS", 91, "tcp", false, 28028, []string{"listen_port", "forward_ports", "sni", "cert_pin"}},
-	{29, "Hybrid Transport", 87, "tcp+udp", false, 28029, []string{"listen_port", "forward_ports", "sni"}},
-	{30, "Experimental", 62, "tcp+udp", false, 28030, []string{"listen_port", "forward_ports"}},
+	{28, "REALITY", 91, "tcp", true, 28028, []string{"listen_port", "forward_ports", "reality_dest", "reality_sni", "speed_limit_mbps"}},
+	{29, "Hysteria2-style QUIC", 90, "tcp", true, 28029, []string{"listen_port", "forward_ports", "sni", "cert_pin", "hy2_up_mbps", "hy2_down_mbps", "hy2_obfs", "hy2_port_hop", "speed_limit_mbps"}},
+	{30, "AnyTLS-style (padded TLS)", 88, "tcp", true, 28030, []string{"listen_port", "forward_ports", "sni", "cert_pin", "anytls_padding", "speed_limit_mbps"}},
 }
 
 var (
@@ -978,8 +987,19 @@ func defaultTunnelsForServer() []TunnelConfig {
 				tc.SNI = "www.speedtest.net"
 			case "ws_path":
 				tc.WSPath = "/ws"
+				if item.ID == 19 {
+					tc.WSPath = "/wt" // WebTransport default path (webtransport.go also falls back to /wt when empty)
+				}
+			case "dns_domain":
+				tc.DNSDomain = dnsDefaultTTDom
+			case "dns_resolver":
+				tc.DNSResolver = "direct"
 			case "raw_transport":
 				tc.RawTransport = "auto"
+			case "reality_dest":
+				tc.RealityDest = realityDefaultDest
+			case "reality_sni":
+				tc.RealitySNI = realityDefaultSNI
 			case "gre_frp":
 				tc.GREFRP = defaultGREFRPConfig(tc.ListenPort, tc.ForwardPorts)
 			case "spoof_wg":
@@ -992,6 +1012,8 @@ func defaultTunnelsForServer() []TunnelConfig {
 				tc.StreamLimit = 64
 			case "speed_limit_mbps":
 				tc.SpeedLimitMBps = "0"
+			case "anytls_padding":
+				tc.AnyTLSPadding = anytlsDefaultPaddingScheme
 			}
 		}
 		list = append(list, tc)
@@ -1027,8 +1049,25 @@ func normalizeTunnels(existing []TunnelConfig) []TunnelConfig {
 			if cur.SNI == "" {
 				cur.SNI = def.SNI
 			}
+			if def.ID == 28 {
+				// REALITY (28) has no "sni" field (it uses reality_sni); drop the
+				// value left over from the old "Custom TLS" placeholder slot.
+				cur.SNI = ""
+			}
 			if cur.WSPath == "" {
 				cur.WSPath = def.WSPath
+			}
+			if cur.DNSDomain == "" {
+				cur.DNSDomain = def.DNSDomain
+			}
+			if cur.DNSResolver == "" {
+				cur.DNSResolver = def.DNSResolver
+			}
+			if strings.TrimSpace(cur.RealityDest) == "" {
+				cur.RealityDest = def.RealityDest
+			}
+			if strings.TrimSpace(cur.RealitySNI) == "" {
+				cur.RealitySNI = def.RealitySNI
 			}
 			if def.RawTransport != "" {
 				rt := strings.ToLower(strings.TrimSpace(cur.RawTransport))
@@ -1055,6 +1094,9 @@ func normalizeTunnels(existing []TunnelConfig) []TunnelConfig {
 			}
 			if strings.TrimSpace(cur.SpeedLimitMBps) == "" {
 				cur.SpeedLimitMBps = "0"
+			}
+			if def.AnyTLSPadding != "" && strings.TrimSpace(cur.AnyTLSPadding) == "" {
+				cur.AnyTLSPadding = def.AnyTLSPadding
 			}
 			out = append(out, cur)
 		} else {

@@ -215,13 +215,22 @@ type TunnelConfig = {
   forward_ports: string;
   sni?: string;
   ws_path?: string;
+  dns_domain?: string;
+  dns_resolver?: string;
   cert_pin?: string;
+  reality_dest?: string;
+  reality_sni?: string;
   raw_transport?: string;
+  anytls_padding?: string;
   gre_frp?: GREFRPConfig;
   spoof_wg?: SpoofWGConfig;
   spoof_native?: SpoofNativeConfig;
   heartbeat_sec?: number;
   stream_limit?: number;
+  hy2_up_mbps?: number;
+  hy2_down_mbps?: number;
+  hy2_obfs?: string;
+  hy2_port_hop?: string;
   speed_limit_mbps: string;
   last_discovery: MethodResult;
 };
@@ -2349,6 +2358,42 @@ export default function App() {
                                       </div>
                                     )}
 
+                                    {draft.reality_dest !== undefined && (
+                                      <div className="form-field">
+                                        <label htmlFor={`rdest-${tunnel.id}`}>REALITY DEST (HOST:443)</label>
+                                        <input
+                                          id={`rdest-${tunnel.id}`}
+                                          disabled={role === "agent"}
+                                          placeholder="www.microsoft.com:443"
+                                          value={draft.reality_dest}
+                                          onChange={(e) =>
+                                            updateDraftTunnel(selectedServer.id, {
+                                              ...draft,
+                                              reality_dest: e.target.value,
+                                            })
+                                          }
+                                        />
+                                      </div>
+                                    )}
+
+                                    {draft.reality_sni !== undefined && (
+                                      <div className="form-field">
+                                        <label htmlFor={`rsni-${tunnel.id}`}>REALITY SERVER NAMES (COMMA-SEPARATED)</label>
+                                        <input
+                                          id={`rsni-${tunnel.id}`}
+                                          disabled={role === "agent"}
+                                          placeholder="www.microsoft.com"
+                                          value={draft.reality_sni}
+                                          onChange={(e) =>
+                                            updateDraftTunnel(selectedServer.id, {
+                                              ...draft,
+                                              reality_sni: e.target.value,
+                                            })
+                                          }
+                                        />
+                                      </div>
+                                    )}
+
                                     {draft.ws_path !== undefined && (
                                       <div className="form-field">
                                         <label htmlFor={`path-${tunnel.id}`}>
@@ -2357,7 +2402,7 @@ export default function App() {
                                         <input
                                           id={`path-${tunnel.id}`}
                                           disabled={role === "agent"}
-                                          placeholder="/ws"
+                                          placeholder={tunnel.id === 19 ? "/wt" : "/ws"}
                                           value={draft.ws_path}
                                           onChange={(e) =>
                                             updateDraftTunnel(selectedServer.id, {
@@ -2368,6 +2413,141 @@ export default function App() {
                                         />
                                       </div>
                                     )}
+
+                                    {draft.dns_domain !== undefined && (
+                                      <div className="form-field">
+                                        <label htmlFor={`dnsdom-${tunnel.id}`}>DNS TUNNEL DOMAIN (NS-delegated)</label>
+                                        <input
+                                          id={`dnsdom-${tunnel.id}`}
+                                          disabled={role === "agent"}
+                                          placeholder="t.example.com"
+                                          value={draft.dns_domain}
+                                          onChange={(e) =>
+                                            updateDraftTunnel(selectedServer.id, { ...draft, dns_domain: e.target.value })
+                                          }
+                                        />
+                                      </div>
+                                    )}
+
+                                    {draft.dns_resolver !== undefined && (
+                                      <div className="form-field">
+                                        <label htmlFor={`dnsres-${tunnel.id}`}>DNS RESOLVER (direct / 8.8.8.8:53 / dot:host:853 / https://…)</label>
+                                        <input
+                                          id={`dnsres-${tunnel.id}`}
+                                          disabled={role === "agent"}
+                                          placeholder="direct"
+                                          value={draft.dns_resolver}
+                                          onChange={(e) =>
+                                            updateDraftTunnel(selectedServer.id, { ...draft, dns_resolver: e.target.value })
+                                          }
+                                        />
+                                      </div>
+                                    )}
+
+                                    {draft.anytls_padding !== undefined && (
+                                      <div className="form-field">
+                                        <label htmlFor={`anypad-${tunnel.id}`}>
+                                          ANYTLS PADDING SCHEME
+                                        </label>
+                                        <textarea
+                                          id={`anypad-${tunnel.id}`}
+                                          disabled={role === "agent"}
+                                          rows={4}
+                                          placeholder="stop=8;0=30-30;1=100-400;..."
+                                          style={{
+                                            width: "100%",
+                                            padding: "8px 12px",
+                                            color: "var(--text)",
+                                            background: "var(--input)",
+                                            border: "1px solid var(--border)",
+                                            borderRadius: 8,
+                                            fontSize: 12,
+                                            fontFamily: "monospace",
+                                            resize: "vertical",
+                                          }}
+                                          value={draft.anytls_padding}
+                                          onChange={(e) =>
+                                            updateDraftTunnel(selectedServer.id, {
+                                              ...draft,
+                                              anytls_padding: e.target.value,
+                                            })
+                                          }
+                                        />
+                                      </div>
+                                    )}
+                                  </>
+                                )}
+
+                                {tunnel.id === 29 && (
+                                  <>
+                                    <div className="form-field">
+                                      <label htmlFor={`hy2_up_mbps-${tunnel.id}`}>HY2 UP (MBPS, 0=UNSHAPED)</label>
+                                      <input
+                                        id={`hy2_up_mbps-${tunnel.id}`}
+                                        type="number"
+                                        min={0}
+                                        disabled={role === "agent"}
+                                        placeholder="0"
+                                        value={draft.hy2_up_mbps ?? 0}
+                                        onChange={(e) =>
+                                          updateDraftTunnel(selectedServer.id, {
+                                            ...draft,
+                                            hy2_up_mbps: Math.max(0, parseInt(e.target.value, 10) || 0),
+                                          })
+                                        }
+                                      />
+                                    </div>
+                                    <div className="form-field">
+                                      <label htmlFor={`hy2_down_mbps-${tunnel.id}`}>HY2 DOWN (MBPS, 0=UNSHAPED)</label>
+                                      <input
+                                        id={`hy2_down_mbps-${tunnel.id}`}
+                                        type="number"
+                                        min={0}
+                                        disabled={role === "agent"}
+                                        placeholder="0"
+                                        value={draft.hy2_down_mbps ?? 0}
+                                        onChange={(e) =>
+                                          updateDraftTunnel(selectedServer.id, {
+                                            ...draft,
+                                            hy2_down_mbps: Math.max(0, parseInt(e.target.value, 10) || 0),
+                                          })
+                                        }
+                                      />
+                                    </div>
+                                    <div className="form-field">
+                                      <label htmlFor={`hy2obfs-${tunnel.id}`}>HY2 OBFUSCATION</label>
+                                      <select
+                                        id={`hy2obfs-${tunnel.id}`}
+                                        className="server-select"
+                                        disabled={role === "agent"}
+                                        value={draft.hy2_obfs || "salamander"}
+                                        onChange={(e) =>
+                                          updateDraftTunnel(selectedServer.id, {
+                                            ...draft,
+                                            hy2_obfs: e.target.value,
+                                          })
+                                        }
+                                        style={{ width: "100%", padding: "10px 12px" }}
+                                      >
+                                        <option value="salamander">Salamander</option>
+                                        <option value="none">None (plain HTTP/3)</option>
+                                      </select>
+                                    </div>
+                                    <div className="form-field">
+                                      <label htmlFor={`hy2hop-${tunnel.id}`}>HY2 PORT HOP (UDP, OPTIONAL)</label>
+                                      <input
+                                        id={`hy2hop-${tunnel.id}`}
+                                        disabled={role === "agent"}
+                                        placeholder="28100-28200"
+                                        value={draft.hy2_port_hop ?? ""}
+                                        onChange={(e) =>
+                                          updateDraftTunnel(selectedServer.id, {
+                                            ...draft,
+                                            hy2_port_hop: e.target.value,
+                                          })
+                                        }
+                                      />
+                                    </div>
                                   </>
                                 )}
 
