@@ -715,6 +715,7 @@ func handleTunnelPing(w http.ResponseWriter, r *http.Request) {
 	stateMu.Lock()
 	for i := range appCfg.Servers {
 		if appCfg.Servers[i].ID == req.ServerID {
+			detachTunnels(&appCfg.Servers[i])
 			for j := range appCfg.Servers[i].Tunnels {
 				if appCfg.Servers[i].Tunnels[j].ID == req.MethodID {
 					appCfg.Servers[i].Tunnels[j].LastDiscovery = res
@@ -1106,6 +1107,7 @@ func handleSpoofNativeAction(w http.ResponseWriter, r *http.Request) {
 		stateMu.Lock()
 		for i := range appCfg.Servers {
 			if appCfg.Servers[i].ID == peerCopy.ID {
+				detachTunnels(&appCfg.Servers[i])
 				for j := range appCfg.Servers[i].Tunnels {
 					if appCfg.Servers[i].Tunnels[j].ID == 27 {
 						appCfg.Servers[i].Tunnels[j].LastDiscovery = res
@@ -1246,6 +1248,7 @@ func handleTunnelsUpdate(w http.ResponseWriter, r *http.Request) {
 			updated.TrafficType = srv.Tunnels[i].TrafficType
 			updated.Implemented = srv.Tunnels[i].Implemented
 			updated.LastDiscovery = prevDiscovery
+			detachTunnels(srv)
 			srv.Tunnels[i] = updated
 			if srv.ActiveMethodID == updated.ID {
 				srv.ActivePort = updated.ListenPort
@@ -1334,6 +1337,7 @@ func handleBatchPortsUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	srv := &appCfg.Servers[sIdx]
+	detachTunnels(srv)
 	for i := range srv.Tunnels {
 		tid := srv.Tunnels[i].ID
 		if upd, ok := byID[tid]; ok {

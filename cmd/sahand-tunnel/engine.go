@@ -1070,6 +1070,24 @@ func recordLifelineEvent(peer *ServerPeer, mID int, mName string, port int, sec 
 	peer.RecentLifelines = history
 }
 
+// detachTunnels gives srv its own Tunnels backing array (and GREFRP copies)
+// before an in-place write under stateMu. ServerPeer values handed to
+// listeners and goroutines share the old array and read it without the lock;
+// copy-on-write keeps those readers race-free.
+func detachTunnels(srv *ServerPeer) {
+	if srv == nil {
+		return
+	}
+	ts := append([]TunnelConfig(nil), srv.Tunnels...)
+	for i := range ts {
+		if ts[i].GREFRP != nil {
+			cp := *ts[i].GREFRP
+			ts[i].GREFRP = &cp
+		}
+	}
+	srv.Tunnels = ts
+}
+
 func markPeerConnectedInbound(peerID, remoteIP string, methodID, port int, latencyMS int64) {
 	stateMu.Lock()
 	defer stateMu.Unlock()
@@ -1099,6 +1117,7 @@ func markPeerConnectedInbound(peerID, remoteIP string, methodID, port int, laten
 					break
 				}
 			}
+			detachTunnels(srv)
 			for j := range srv.Tunnels {
 				if srv.Tunnels[j].ID == methodID {
 					srv.Tunnels[j].LastDiscovery = MethodResult{
@@ -1601,6 +1620,7 @@ func switchNextMethod(peerID string) (bool, string, error) {
 		return false, "", errors.New("server not found")
 	}
 
+	detachTunnels(updatedPeer)
 	for i := range updatedPeer.Tunnels {
 		if r, ok := testedResults[updatedPeer.Tunnels[i].ID]; ok {
 			updatedPeer.Tunnels[i].LastDiscovery = r
@@ -1744,6 +1764,7 @@ func startDiscoveryLoop(peerID string) {
 					return
 				}
 
+				detachTunnels(updatedPeer)
 				for i := range updatedPeer.Tunnels {
 					if r, ok := results[updatedPeer.Tunnels[i].ID]; ok {
 						updatedPeer.Tunnels[i].LastDiscovery = r

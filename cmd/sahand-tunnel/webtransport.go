@@ -189,15 +189,37 @@ type wtServerHandler struct {
 
 // wtPacketConn is what the engine holds for the UDP side; closing it shuts
 // the WebTransport/HTTP3 server down first so CONNECTION_CLOSE goes out.
+//
+// We run our own QUIC accept loop and hand each connection to
+// ServeQUICConn instead of calling webtransport.Server.Serve: Serve does
+// refCount.Add in its own goroutine, which races with refCount.Wait in Close
+// when the listener is closed right after start (seen under -race).
 type wtPacketConn struct {
 	*net.UDPConn
 	srv  *webtransport.Server
+	ln   *quic.EarlyListener
+	done chan struct{} // closed when the accept loop has returned
 	once sync.Once
 }
 
 func (c *wtPacketConn) Close() error {
-	c.once.Do(func() { _ = c.srv.Close() })
+	c.once.Do(func() {
+		_ = c.srv.Close() // CONNECTION_CLOSE to live sessions while the socket is open
+		_ = c.ln.Close()
+		<-c.done
+	})
 	return c.UDPConn.Close()
+}
+
+func wtServeQUIC(srv *webtransport.Server, ln *quic.EarlyListener, done chan struct{}) {
+	defer close(done)
+	for {
+		qconn, err := ln.Accept(context.Background())
+		if err != nil {
+			return
+		}
+		go func() { _ = srv.ServeQUICConn(qconn) }()
+	}
 }
 
 func startWebTransportServer(peer ServerPeer, tc TunnelConfig) (net.PacketConn, net.Listener) {
@@ -215,8 +237,16 @@ func startWebTransportServer(peer ServerPeer, tc TunnelConfig) (net.PacketConn, 
 				IdleTimeout: 120 * time.Second,
 			}
 			h.wt = &webtransport.Server{H3: h3, Config: wtSessionConfig(tc)}
-			go func() { _ = h.wt.Serve(uConn) }()
-			boundUDP = &wtPacketConn{UDPConn: uConn, srv: h.wt}
+			qconf := h3.QUICConfig.Clone()
+			qconf.EnableDatagrams = true
+			qconf.EnableStreamResetPartialDelivery = true
+			if ln, err := quic.ListenEarly(uConn, h3.TLSConfig, qconf); err == nil {
+				done := make(chan struct{})
+				go wtServeQUIC(h.wt, ln, done)
+				boundUDP = &wtPacketConn{UDPConn: uConn, srv: h.wt, ln: ln, done: done}
+			} else {
+				_ = uConn.Close()
+			}
 		}
 	}
 

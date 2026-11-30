@@ -1,6 +1,12 @@
 # Changelog
 
 ## Round 3: real 05 ShadowTLS v3, 07 Trojan; wire v3 for 10/24; smux for 21/22; binary framing 06/08; FRP removed from 25; 27 audit
+
+### Race fixes (go test -race clean)
+- Copy-on-write for each server's `Tunnels` slice (`detachTunnels`) before in-place writes under `stateMu`; listeners holding `ServerPeer` copies no longer race with status updates.
+- Method 27: `startSpoofNativeServer` works on a private copy of `SpoofNative` instead of writing into the shared config.
+- Method 19: own QUIC accept loop + `ServeQUICConn` instead of `webtransport.Server.Serve` (avoids an upstream WaitGroup Add/Wait race on quick close).
+- Method 29: hop interval is captured per connection (test-only race on the global).
 - **Breaking (wire) — update Master and Agent together.** Methods 05, 06, 07, 08 (TCP fallback), 10, 21, 22, 24 and 27 changed their wire format and do not interoperate with older nodes in either direction; the panel action set of 25 changed (`install_frp` removed). IDs, default ports and existing config fields are unchanged (new optional fields: `shadowtls_handshake` for 05, `trojan_fallback` for 07).
 - Listener layout: the shared per-method TLS/TCP listener now serves only 04 (HTTP CONNECT text request) and, with the binary framing of `tunnel_binframe.go`, 06 and the TCP fallback of 08. 05 (ShadowTLS v3) and 07 (Trojan) run their own listeners. The dead `STREAM` / `RELAY` / `QUIC` request-line parsing and `X-Tunnel-Mode` / `X-Target-Port` header handling were removed from the shared listener; anything other than a method-04 `CONNECT` or an authenticated sync is rejected.
 

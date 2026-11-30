@@ -1218,6 +1218,11 @@ func startSpoofNativeServer(peer ServerPeer, tc TunnelConfig) (net.Listener, net
 
 	if tc.SpoofNative == nil {
 		tc.SpoofNative = defaultSpoofNativeConfig()
+	} else {
+		// tc.SpoofNative points into appCfg; work on a private copy so the
+		// defaults below never write shared state without stateMu.
+		cp := *tc.SpoofNative
+		tc.SpoofNative = &cp
 	}
 	if tc.SpoofNative.PeerPublicIP == "" && isValidIPv4String(peer.IP) {
 		tc.SpoofNative.PeerPublicIP = peer.IP

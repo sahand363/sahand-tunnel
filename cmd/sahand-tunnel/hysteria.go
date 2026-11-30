@@ -607,6 +607,7 @@ type hy2HopClientConn struct {
 	cur     atomic.Int32
 	stop    chan struct{}
 	once    sync.Once
+	every   time.Duration // hop interval, read once at construction
 }
 
 func newHy2HopClientConn(logical *net.UDPAddr, ports []int) (*hy2HopClientConn, error) {
@@ -619,7 +620,7 @@ func newHy2HopClientConn(logical *net.UDPAddr, ports []int) (*hy2HopClientConn, 
 		return nil, err
 	}
 	configureUDPSocketBuffers(uc)
-	c := &hy2HopClientConn{UDPConn: uc, logical: logical, ip: ip.Unmap(), ports: ports, stop: make(chan struct{})}
+	c := &hy2HopClientConn{UDPConn: uc, logical: logical, ip: ip.Unmap(), ports: ports, stop: make(chan struct{}), every: hy2HopInterval}
 	c.hop()
 	go c.hopLoop()
 	return c, nil
@@ -630,7 +631,7 @@ func (c *hy2HopClientConn) hop() {
 }
 
 func (c *hy2HopClientConn) hopLoop() {
-	t := time.NewTicker(hy2HopInterval)
+	t := time.NewTicker(c.every)
 	defer t.Stop()
 	for {
 		select {
