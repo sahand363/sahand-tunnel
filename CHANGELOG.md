@@ -2,6 +2,11 @@
 
 ## Round 3: real 05 ShadowTLS v3, 07 Trojan; wire v3 for 10/24; smux for 21/22; binary framing 06/08; FRP removed from 25; 27 audit
 
+### SSH menu
+- New header box: panel address (domain URL when Domain & SSL is set, otherwise `http://<public-ip>:<port>`), role, live service state, and the menu command.
+- New shortcut command `sahand` (created by install.sh, removed by Uninstall); `sahand-tunnel menu` still works.
+- Grouped, coloured options (colour off when not a terminal or `NO_COLOR` is set). Install summary now shows the real panel address too.
+
 ### Race fixes (go test -race clean)
 - Copy-on-write for each server's `Tunnels` slice (`detachTunnels`) before in-place writes under `stateMu`; listeners holding `ServerPeer` copies no longer race with status updates.
 - Method 27: `startSpoofNativeServer` works on a private copy of `SpoofNative` instead of writing into the shared config.

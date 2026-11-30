@@ -605,14 +605,13 @@ if ! systemctl is-active --quiet sahand-tunnel; then
     fail "Sahand Tunnel service failed to start."
 fi
 
-echo
-echo "======================================"
-echo "       SAHAND TUNNEL INSTALLED"
-echo "======================================"
-echo
-echo "Role: ${ROLE}"
-echo "Application port: ${APP_PORT}"
-echo
+# Short command for the SSH menu.
+cat > /usr/local/bin/sahand <<SHORTCUT
+#!/usr/bin/env bash
+export SAHAND_CONFIG="${CONFIG}"
+exec "${BIN}" menu "\$@"
+SHORTCUT
+chmod 0755 /usr/local/bin/sahand
 
 PANEL_URL="$(python3 - "$CONFIG" <<'PY'
 import json
@@ -625,24 +624,36 @@ print(cfg.get("panel_url") or "")
 PY
 )"
 
-if [ -n "$PANEL_URL" ]; then
-    echo "Panel address:"
-    echo "  ${PANEL_URL}"
+if [ -z "$PANEL_URL" ]; then
+    PUBLIC_IP=""
+    for u in https://api.ipify.org https://ipv4.icanhazip.com https://checkip.amazonaws.com; do
+        PUBLIC_IP="$(curl -fsS --max-time 3 "$u" 2>/dev/null | tr -d '[:space:]')" || PUBLIC_IP=""
+        [[ "$PUBLIC_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] && break
+        PUBLIC_IP=""
+    done
+    [ -n "$PUBLIC_IP" ] || PUBLIC_IP="$(ip -4 route get 8.8.8.8 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)"
+    [ -n "$PUBLIC_IP" ] || PUBLIC_IP="SERVER-IP"
+    PANEL_SHOW="http://${PUBLIC_IP}:${APP_PORT}"
 else
-    echo "Panel address:"
-    echo "  http://SERVER-IP:${APP_PORT}"
-    echo
-    echo "Domain and HTTPS are not configured."
+    PANEL_SHOW="$PANEL_URL"
 fi
 
+if [ -t 1 ]; then C="\033[1;36m"; G="\033[1;32m"; Y="\033[1;33m"; D="\033[2m"; N="\033[0m"; else C=""; G=""; Y=""; D=""; N=""; fi
+
 echo
-echo "To configure domain and HTTPS later, run:"
-echo "  sahand-tunnel menu"
+echo -e "${C}╔══════════════════════════════════════════════════════════╗${N}"
+echo -e "${C}║${N}   Sahand Tunnel installed                                ${C}║${N}"
+echo -e "${C}╚══════════════════════════════════════════════════════════╝${N}"
 echo
-echo "Allow TCP port ${APP_PORT} in your firewall."
-echo "For HTTPS, also allow TCP ports 80 and 443."
+echo -e "  Role        ${ROLE}"
+echo -e "  Panel       ${G}${PANEL_SHOW}${N}"
+if [ -z "$PANEL_URL" ]; then
+    echo -e "              ${D}IP mode, no HTTPS. Add a domain from the menu (option 1).${N}"
+fi
+echo -e "  SSH menu    ${Y}sahand${N}   ${D}(or: sahand-tunnel menu)${N}"
 echo
-echo "Installation completed successfully."
+echo -e "  ${D}Firewall: allow TCP ${APP_PORT}. For HTTPS also allow TCP 80 and 443.${N}"
+echo
 
 if [ "$NO_MENU" != "1" ]; then
     export SAHAND_CONFIG="$CONFIG"

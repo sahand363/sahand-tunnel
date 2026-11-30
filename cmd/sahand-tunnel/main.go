@@ -61,7 +61,7 @@ func printUsage() {
 	fmt.Println("Usage:")
 	fmt.Println("  sahand-tunnel init [options]")
 	fmt.Println("  sahand-tunnel serve")
-	fmt.Println("  sahand-tunnel menu")
+	fmt.Println("  sahand-tunnel menu      (shortcut: sahand)")
 	fmt.Println("  sahand-tunnel version")
 }
 
@@ -177,21 +177,10 @@ func runInit(args []string) error {
 
 func runMenu() {
 	reader := bufio.NewReader(os.Stdin)
+	st := newMenuStyle()
+	info := loadMenuInfo()
 	for {
-		fmt.Println()
-		fmt.Println("================================")
-		fmt.Println("       SAHAND TUNNEL")
-		fmt.Println("================================")
-		fmt.Println("1. Configure Domain & SSL")
-		fmt.Println("2. Start Service")
-		fmt.Println("3. Restart Service")
-		fmt.Println("4. Stop Service")
-		fmt.Println("5. Service Status")
-		fmt.Println("6. View Logs")
-		fmt.Println("7. Update")
-		fmt.Println("8. Uninstall")
-		fmt.Println("0. Exit")
-		fmt.Print("\nSelect an option: ")
+		drawMenu(st, info)
 
 		choice, err := reader.ReadString('\n')
 		if err != nil && !errors.Is(err, io.EOF) {
@@ -209,6 +198,7 @@ func runMenu() {
 			if err := cmd.Run(); err != nil {
 				fmt.Println("Domain/SSL configuration failed:", err)
 			}
+			info = loadMenuInfo() // panel address may have changed
 		case "2":
 			runSystemctl("enable", "--now", "sahand-tunnel")
 		case "3":
@@ -238,13 +228,13 @@ func runMenu() {
 				return
 			}
 		default:
-			fmt.Println("Invalid option.")
+			fmt.Println(st.red("  Invalid option."))
 		}
 
 		if errors.Is(err, io.EOF) {
 			return
 		}
-		fmt.Print("\nPress Enter to continue...")
+		fmt.Print(st.dim("\n  Press Enter to go back to the menu..."))
 		_, _ = reader.ReadString('\n')
 	}
 }
@@ -271,6 +261,7 @@ func runUninstall(reader *bufio.Reader) bool {
 		"/etc/systemd/system/sahand-tunnel.service",
 		"/usr/local/bin/sahand-tunnel-domain",
 		"/usr/local/bin/sahand-tunnel-update",
+		"/usr/local/bin/sahand",
 		"/etc/sahand-tunnel",
 		"/var/lib/sahand-tunnel",
 		"/usr/local/bin/sahand-tunnel",
