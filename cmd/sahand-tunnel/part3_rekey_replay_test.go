@@ -308,6 +308,15 @@ func TestPart3ReplayProtectionAndRateLimiting(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WriteMessage failed: %v", err)
 	}
+	obfsKey, err := noiseHandshakeObfsKey(cfgSnap, peer)
+	if err != nil {
+		t.Fatalf("noiseHandshakeObfsKey failed: %v", err)
+	}
+
+	capturedWire, err := sealNoiseHandshakePacket(obfsKey, true, noiseWireTypeHandshakeMsg1, msg1Wire, 64)
+	if err != nil {
+		t.Fatalf("sealNoiseHandshakePacket failed: %v", err)
+	}
 
 	sendCapturedMsg1 := func() error {
 		c, dErr := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(tc.ListenPort)), 2*time.Second)
@@ -316,12 +325,12 @@ func TestPart3ReplayProtectionAndRateLimiting(t *testing.T) {
 		}
 		defer c.Close()
 		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
-		var hdr [3]byte
-		hdr[0] = noiseWireTypeHandshakeMsg1
-		binary.BigEndian.PutUint16(hdr[1:3], uint16(len(msg1Wire)))
-		_, _ = c.Write(hdr[:])
-		_, _ = c.Write(msg1Wire)
-		_, rErr := io.ReadFull(c, hdr[:])
+		// The exact captured wire bytes (salt, masked length, ciphertext and
+		// padding) are re-sent verbatim, as a censor's replay probe would.
+		if _, wErr := c.Write(capturedWire); wErr != nil {
+			return wErr
+		}
+		_, _, rErr := readNoiseHandshakePacket(c, obfsKey, false)
 		return rErr
 	}
 

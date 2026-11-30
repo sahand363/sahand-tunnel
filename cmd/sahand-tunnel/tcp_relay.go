@@ -1,14 +1,27 @@
 package main
 
+// Method 06 — TCP Relay (unencrypted). Plain TCP to the shared tunnel
+// listener; every connection starts with one binary request
+// (tunnel_binframe.go) authenticated with the pairing-secret HMAC credential.
+// The relayed payload is not encrypted.
+
 import (
-	"bufio"
-	"fmt"
-	"io"
 	"net"
 	"strconv"
 	"strings"
 	"time"
 )
+
+func dialTCPRelay(peer ServerPeer, tc TunnelConfig, timeout time.Duration) (net.Conn, error) {
+	targetAddr := net.JoinHostPort(strings.TrimSpace(peer.IP), strconv.Itoa(tc.ListenPort))
+	dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
+	conn, err := dialer.Dial("tcp", targetAddr)
+	if err != nil {
+		return nil, err
+	}
+	enableKeepAlive(conn)
+	return conn, nil
+}
 
 func probeTCPRelay(peer ServerPeer, tc TunnelConfig, localNodeID string) MethodResult {
 	res := MethodResult{
@@ -17,10 +30,8 @@ func probeTCPRelay(peer ServerPeer, tc TunnelConfig, localNodeID string) MethodR
 		TestedAt:  time.Now().UTC().Format("15:04:05 UTC"),
 	}
 
-	targetAddr := net.JoinHostPort(peer.IP, strconv.Itoa(tc.ListenPort))
 	start := time.Now()
-	dialer := &net.Dialer{Timeout: 4 * time.Second}
-	rawConn, err := dialer.Dial("tcp", targetAddr)
+	rawConn, err := dialTCPRelay(peer, tc, 4*time.Second)
 	if err != nil {
 		res.Success = false
 		if strings.Contains(err.Error(), "timeout") || strings.Contains(err.Error(), "i/o timeout") {
@@ -31,34 +42,15 @@ func probeTCPRelay(peer ServerPeer, tc TunnelConfig, localNodeID string) MethodR
 		return res
 	}
 	defer rawConn.Close()
-	enableKeepAlive(rawConn)
 	_ = rawConn.SetDeadline(time.Now().Add(5 * time.Second))
 
-	authLine, err := tunnelAuthHeaderLine(peer, tunnelProbePurpose(strconv.Itoa(tc.ListenPort)))
-	if err != nil {
+	if err := binTunnelRoundTrip(rawConn, peer, binTunnelKindProbe, strconv.Itoa(tc.ListenPort), buildMasterTimeHeader(), nil); err != nil {
 		res.Success = false
-		res.ErrorReason = "Authentication failure"
-		return res
-	}
-	req := fmt.Sprintf("RELAY probe:%d SAHAND/1.0\r\nX-Tunnel-Mode: tcp-relay\r\n%sX-Target-Port: probe:%d\r\n\r\n",
-		tc.ListenPort, authLine, tc.ListenPort)
-
-	if _, err := rawConn.Write([]byte(req)); err != nil {
-		res.Success = false
-		res.ErrorReason = "Protocol mismatch"
-		return res
-	}
-
-	br := bufio.NewReader(rawConn)
-	statusLine, err := br.ReadString('\n')
-	if err != nil {
-		res.Success = false
-		res.ErrorReason = "Timeout"
-		return res
-	}
-	if !strings.Contains(statusLine, "200") {
-		res.Success = false
-		res.ErrorReason = "Protocol mismatch"
+		if strings.Contains(err.Error(), "timeout") {
+			res.ErrorReason = "Timeout"
+		} else {
+			res.ErrorReason = "Protocol mismatch"
+		}
 		return res
 	}
 
@@ -70,88 +62,30 @@ func probeTCPRelay(peer ServerPeer, tc TunnelConfig, localNodeID string) MethodR
 	return res
 }
 
-func handleTCPRelayProbeReply(conn net.Conn) {
-	_, _ = conn.Write([]byte("SAHAND/1.0 200 OK\r\n\r\n"))
-}
-
-func handleTCPRelayIncomingTraffic(conn net.Conn, br *bufio.Reader, tc TunnelConfig, targetPort string) {
-	target, err := net.DialTimeout("tcp", "127.0.0.1:"+targetPort, 5*time.Second)
+func pushTCPRelayParitySync(peer ServerPeer, tc TunnelConfig, latencyMS int64) bool {
+	rawConn, err := dialTCPRelay(peer, tc, 4*time.Second)
 	if err != nil {
-		_, _ = conn.Write([]byte("SAHAND/1.0 502 UNREACHABLE\r\n\r\n"))
-		return
+		return false
 	}
-	defer target.Close()
-	enableKeepAlive(target)
-
-	_, _ = conn.Write([]byte("SAHAND/1.0 200 STREAM\r\n\r\n"))
-
-	if br.Buffered() > 0 {
-		buf := make([]byte, br.Buffered())
-		n, _ := br.Read(buf)
-		if n > 0 {
-			_, _ = target.Write(buf[:n])
-		}
-	}
-
-	mbLimit := parseSpeedLimit(tc.SpeedLimitMBps)
-	txW := newThrottledWriter(target, &appRxBytes, mbLimit)
-	rxW := newThrottledWriter(conn, &appTxBytes, mbLimit)
-
-	done := make(chan struct{}, 2)
-	go func() { _, _ = io.Copy(txW, conn); done <- struct{}{} }()
-	go func() { _, _ = io.Copy(rxW, target); done <- struct{}{} }()
-	<-done
+	defer rawConn.Close()
+	_ = rawConn.SetDeadline(time.Now().Add(6 * time.Second))
+	return binTunnelParitySync(rawConn, peer, tc, latencyMS)
 }
 
 func forwardTCPRelayTraffic(client net.Conn, peer ServerPeer, tc TunnelConfig, targetPort string) {
 	defer client.Close()
 
-	remoteAddr := net.JoinHostPort(peer.IP, strconv.Itoa(tc.ListenPort))
-	dialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
-	rawConn, err := dialer.Dial("tcp", remoteAddr)
+	rawConn, err := dialTCPRelay(peer, tc, 8*time.Second)
 	if err != nil {
 		return
 	}
 	defer rawConn.Close()
-	enableKeepAlive(rawConn)
 
-	authLine, err := tunnelAuthHeaderLine(peer, tunnelForwardPurpose(targetPort))
-	if err != nil {
+	_ = rawConn.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := binTunnelRoundTrip(rawConn, peer, binTunnelKindForward, targetPort, "", nil); err != nil {
 		return
 	}
-	req := fmt.Sprintf("RELAY 127.0.0.1:%s SAHAND/1.0\r\nX-Tunnel-Mode: tcp-relay\r\n%sX-Target-Port: %s\r\n\r\n",
-		targetPort, authLine, targetPort)
+	_ = rawConn.SetDeadline(time.Time{})
 
-	if _, err := rawConn.Write([]byte(req)); err != nil {
-		return
-	}
-
-	br := bufio.NewReader(rawConn)
-	statusLine, err := br.ReadString('\n')
-	if err != nil || !strings.Contains(statusLine, "200") {
-		return
-	}
-	for {
-		line, err := br.ReadString('\n')
-		if err != nil || line == "\r\n" || line == "\n" {
-			break
-		}
-	}
-
-	if br.Buffered() > 0 {
-		buf := make([]byte, br.Buffered())
-		n, _ := br.Read(buf)
-		if n > 0 {
-			_, _ = client.Write(buf[:n])
-		}
-	}
-
-	mbLimit := parseSpeedLimit(tc.SpeedLimitMBps)
-	txW := newThrottledWriter(rawConn, &appTxBytes, mbLimit)
-	rxW := newThrottledWriter(client, &appRxBytes, mbLimit)
-
-	done := make(chan struct{}, 2)
-	go func() { _, _ = io.Copy(txW, client); done <- struct{}{} }()
-	go func() { _, _ = io.Copy(rxW, rawConn); done <- struct{}{} }()
-	<-done
+	carrierPipe(closeWriteConn{rawConn}, client, tc.SpeedLimitMBps)
 }

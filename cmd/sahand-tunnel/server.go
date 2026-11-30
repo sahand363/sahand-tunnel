@@ -984,7 +984,7 @@ func handleSpoofNativeAction(w http.ResponseWriter, r *http.Request) {
 	}
 	if tIdx < 0 {
 		stateMu.Unlock()
-		http.Error(w, "Method 27 (Native Spoof Engine) not found", http.StatusNotFound)
+		http.Error(w, "Method 27 (Spoof Pipe) not found", http.StatusNotFound)
 		return
 	}
 

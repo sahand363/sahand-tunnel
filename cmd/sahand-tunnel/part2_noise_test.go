@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -308,14 +307,19 @@ func TestPart2Message1AloneHasZeroSideEffects(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DialTimeout failed: %v", err)
 	}
-	var hdr [3]byte
-	hdr[0] = noiseWireTypeHandshakeMsg1
-	binary.BigEndian.PutUint16(hdr[1:3], uint16(len(msg1Wire)))
-	_, _ = rawConn.Write(hdr[:])
-	_, _ = rawConn.Write(msg1Wire)
+	obfsKey, err := noiseHandshakeObfsKey(cfgSnap, peer)
+	if err != nil {
+		t.Fatalf("noiseHandshakeObfsKey failed: %v", err)
+	}
+	_ = rawConn.SetDeadline(time.Now().Add(3 * time.Second))
+	if err := writeNoiseHandshakePacket(rawConn, obfsKey, true, noiseWireTypeHandshakeMsg1, msg1Wire); err != nil {
+		t.Fatalf("writeNoiseHandshakePacket failed: %v", err)
+	}
 
 	// Read Message 2 from server and then immediately close rawConn without sending Message 3
-	_, _ = io.ReadFull(rawConn, hdr[:])
+	if typ, _, err := readNoiseHandshakePacket(rawConn, obfsKey, false); err != nil || typ != noiseWireTypeHandshakeMsg2 {
+		t.Fatalf("expected obfuscated Message 2, got type=0x%02x err=%v", typ, err)
+	}
 	_ = rawConn.Close()
 
 	time.Sleep(80 * time.Millisecond)
@@ -351,34 +355,30 @@ func TestPart2FrameParserAADAndTruncatedConnectionHandling(t *testing.T) {
 		t.Fatalf("expected WriteFrame to reject plaintext exceeding noiseMaxPlaintextLen")
 	}
 
-	// Tamper with the 1st byte of the 3-byte AAD wire header on the wire and verify ReadFrame rejects it
-	rawCli, rawSrv := net.Pipe()
-	defer rawCli.Close()
-	defer rawSrv.Close()
+	// Tamper with the masked length prefix and with the sealed type byte on the
+	// wire: both are covered by the AEAD (length as AAD, type inside the
+	// plaintext) so ReadFrame must reject them.
+	for _, tamperAt := range []int{0, 1, noiseFrameLenPrefixLen, noiseFrameLenPrefixLen + 5} {
+		rawCli, rawSrv := net.Pipe()
+		txState := newNoiseCipherState(k1, m1)
+		rxState := newNoiseCipherState(k1, m1)
+		srvWatcher := newNoiseTransportConn(rawSrv, false, rxState, newNoiseCipherState(k2, m2), [32]byte{}, nil)
 
-	txState := newNoiseCipherState(k1, m1)
-	rxState := newNoiseCipherState(k1, m1)
-	srvWatcher := newNoiseTransportConn(rawSrv, false, rxState, newNoiseCipherState(k2, m2), [32]byte{}, nil)
+		go func(pos int) {
+			wire, _ := sealNoiseTransportRecord(txState, noiseFrameTypeData, []byte("authenticated-frame-payload"), 40)
+			wire[pos] ^= 0x01
+			_, _ = rawCli.Write(wire)
+			// Keep feeding so a length-prefix tamper that inflates the
+			// record still terminates (AEAD fails) instead of blocking.
+			filler := make([]byte, noiseMaxCiphertextLen)
+			_, _ = rawCli.Write(filler)
+		}(tamperAt)
 
-	go func() {
-		txState.mu.Lock()
-		mask := txState.nextFrameMaskLocked()
-		txState.mu.Unlock()
-
-		plain := []byte("authenticated-frame-payload")
-		var hdr [3]byte
-		hdr[0] = noiseFrameTypeData
-		binary.BigEndian.PutUint16(hdr[1:3], uint16(len(plain))^mask)
-		ct, _ := txState.EncryptWithAd(hdr[:], plain)
-
-		// Flip FrameType in the wire header from Data (0x01) to Close (0x05)
-		hdr[0] = noiseFrameTypeClose
-		_, _ = rawCli.Write(hdr[:])
-		_, _ = rawCli.Write(ct)
-	}()
-
-	if _, _, err := srvWatcher.ReadFrame(); err == nil {
-		t.Fatalf("expected AAD authentication failure when 3-byte frame header is modified on the wire")
+		if _, _, err := srvWatcher.ReadFrame(); err == nil {
+			t.Fatalf("expected authentication failure when wire byte %d is modified", tamperAt)
+		}
+		_ = rawCli.Close()
+		_ = rawSrv.Close()
 	}
 
 	// Truncated frame handling: close connection mid-ciphertext and verify ReadFrame returns an error cleanly
@@ -388,18 +388,8 @@ func TestPart2FrameParserAADAndTruncatedConnectionHandling(t *testing.T) {
 	truncReader := newNoiseTransportConn(truncSrv, false, rxTrunc, newNoiseCipherState(k2, m2), [32]byte{}, nil)
 
 	go func() {
-		txTrunc.mu.Lock()
-		mask := txTrunc.nextFrameMaskLocked()
-		txTrunc.mu.Unlock()
-
-		plain := make([]byte, 512)
-		var hdr [3]byte
-		hdr[0] = noiseFrameTypeData
-		binary.BigEndian.PutUint16(hdr[1:3], uint16(len(plain))^mask)
-		ct, _ := txTrunc.EncryptWithAd(hdr[:], plain)
-
-		_, _ = truncCli.Write(hdr[:])
-		_, _ = truncCli.Write(ct[:100])
+		wire, _ := sealNoiseTransportRecord(txTrunc, noiseFrameTypeData, make([]byte, 512), 0)
+		_, _ = truncCli.Write(wire[:100])
 		_ = truncCli.Close()
 	}()
 

@@ -220,8 +220,10 @@ type TunnelConfig = {
   cert_pin?: string;
   reality_dest?: string;
   reality_sni?: string;
+  shadowtls_handshake?: string;
   raw_transport?: string;
   anytls_padding?: string;
+  trojan_fallback?: string;
   gre_frp?: GREFRPConfig;
   spoof_wg?: SpoofWGConfig;
   spoof_native?: SpoofNativeConfig;
@@ -473,7 +475,7 @@ export default function App() {
   const [spoofBundleInput, setSpoofBundleInput] = useState<string>("");
   const [copiedBundle, setCopiedBundle] = useState<boolean>(false);
 
-  // Method 27 (Independent Native Spoof Engine) states
+  // Method 27 (Spoof Pipe, external spoof-tunnel core) states
   const [m27ActionBusy, setM27ActionBusy] = useState<string | null>(null);
   const [m27ActionNotice, setM27ActionNotice] = useState<string>("");
   const [m27BundleInput, setM27BundleInput] = useState<string>("");
@@ -2394,6 +2396,24 @@ export default function App() {
                                       </div>
                                     )}
 
+                                    {draft.shadowtls_handshake !== undefined && (
+                                      <div className="form-field">
+                                        <label htmlFor={`stls-${tunnel.id}`}>SHADOWTLS HANDSHAKE SERVER (HOST:443, TLS 1.3)</label>
+                                        <input
+                                          id={`stls-${tunnel.id}`}
+                                          disabled={role === "agent"}
+                                          placeholder="www.apple.com:443"
+                                          value={draft.shadowtls_handshake}
+                                          onChange={(e) =>
+                                            updateDraftTunnel(selectedServer.id, {
+                                              ...draft,
+                                              shadowtls_handshake: e.target.value,
+                                            })
+                                          }
+                                        />
+                                      </div>
+                                    )}
+
                                     {draft.ws_path !== undefined && (
                                       <div className="form-field">
                                         <label htmlFor={`path-${tunnel.id}`}>
@@ -2476,6 +2496,26 @@ export default function App() {
                                       </div>
                                     )}
                                   </>
+                                )}
+
+                                {tunnel.id === 7 && (
+                                  <div className="form-field">
+                                    <label htmlFor={`trojanfb-${tunnel.id}`}>
+                                      TROJAN FALLBACK (HOST:PORT, EMPTY = BUILT-IN PAGE)
+                                    </label>
+                                    <input
+                                      id={`trojanfb-${tunnel.id}`}
+                                      disabled={role === "agent"}
+                                      placeholder="127.0.0.1:80"
+                                      value={draft.trojan_fallback ?? ""}
+                                      onChange={(e) =>
+                                        updateDraftTunnel(selectedServer.id, {
+                                          ...draft,
+                                          trojan_fallback: e.target.value,
+                                        })
+                                      }
+                                    />
+                                  </div>
                                 )}
 
                                 {tunnel.id === 29 && (
@@ -3100,19 +3140,6 @@ export default function App() {
                                       }
                                     >
                                       <span>Re-Apply GRE</span>
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="next-method-btn"
-                                      disabled={greActionBusy !== null}
-                                      onClick={() =>
-                                        handleGREFRPServiceAction(
-                                          selectedServer.id,
-                                          "install_frp"
-                                        )
-                                      }
-                                    >
-                                      <span>Install FRP v0.61.1 (optional, not started)</span>
                                     </button>
                                     <button
                                       type="button"
@@ -3942,7 +3969,7 @@ export default function App() {
                         )}
 
                         {/* ==========================================================
-                            METHOD 27: INDEPENDENT NATIVE SPOOF ENGINE UI
+                            METHOD 27: SPOOF PIPE (EXTERNAL SPOOF-TUNNEL CORE) UI
                            ========================================================== */}
                         {expanded && tunnel.id === 27 && snDraft && (
                           <div className="tunnel-settings">
@@ -4022,7 +4049,7 @@ export default function App() {
                                 </div>
                               )}
 
-                              {snDraft.mode === "pure" && (
+                              {snDraft.mode !== "wireguard" && (
                                 <div
                                   style={{
                                     fontSize: "11.5px",
@@ -4031,12 +4058,12 @@ export default function App() {
                                     paddingTop: "6px",
                                   }}
                                 >
-                                  <strong>Security Note (Pure Spoof):</strong> Pure Spoof
-                                  transports raw datagrams over the native Spoof UDP pipe
-                                  without WireGuard or TLS encryption overhead. Ensure your
-                                  forwarded inbound traffic (e.g. TLS / Xray / SSH) is
-                                  already encrypted, or select Spoof + WireGuard / QUIC /
-                                  Noise below.
+                                  <strong>Security Note:</strong> the IP spoofing is done
+                                  by the external spoof-tunnel program (spoof-core-m27), not
+                                  by Sahand. Over its UDP pipe Sahand seals every packet with
+                                  ChaCha20-Poly1305 (key derived from the pairing secret, no
+                                  forward secrecy). "QUIC" and "Noise" are legacy names for
+                                  this same envelope; there is no QUIC or Noise protocol.
                                 </div>
                               )}
                             </div>
@@ -4066,16 +4093,16 @@ export default function App() {
                                   style={{ width: "100%", padding: "10px 12px" }}
                                 >
                                   <option value="pure">
-                                    1. Pure Spoof (Native UDP Pipe — No WG/TLS)
+                                    1. Spoof Pipe + ChaCha20-Poly1305 envelope
                                   </option>
                                   <option value="wireguard">
                                     2. Spoof + WireGuard (Isolated wg-spoof27)
                                   </option>
                                   <option value="quic">
-                                    3. Spoof + QUIC (TLS 1.3 Multiplexed over Spoof Pipe)
+                                    3. "quic" (legacy name, same envelope as 1, no QUIC)
                                   </option>
                                   <option value="noise">
-                                    4. Spoof + Noise (Noise_IKpsk2 ChaCha20-Poly1305)
+                                    4. "noise" (legacy name, same envelope as 1, no Noise)
                                   </option>
                                 </select>
                               </div>

@@ -15,8 +15,10 @@ import (
 	"time"
 )
 
-// startSharedTunnelListener runs handleIncomingTunnelConn (the shared listener
-// behind methods 02–08) on a plain TCP socket, as method 06 does.
+// startSharedTunnelListener runs handleIncomingTunnelConn (the generic tunnel
+// listener of methods 04, 06 and 08) on a plain TCP socket. The text-request
+// tests use the method 04 config; 06/08 use the binary framing
+// (tunnel_binframe_test.go).
 func startSharedTunnelListener(t *testing.T, peerID string, tc TunnelConfig) (string, func()) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -40,12 +42,12 @@ func setupSharedListenerTest(t *testing.T, forwardPort string) (ServerPeer, Tunn
 	peer, _ := setupWSSTestEnv(t)
 	var tc TunnelConfig
 	for _, x := range peer.Tunnels {
-		if x.ID == 6 {
+		if x.ID == 4 {
 			tc = x
 		}
 	}
-	if tc.ID != 6 {
-		t.Fatalf("method 06 not found in default tunnels")
+	if tc.ID != 4 {
+		t.Fatalf("method 04 not found in default tunnels")
 	}
 	tc.Enabled = true
 	tc.ForwardPorts = forwardPort
@@ -58,7 +60,7 @@ func buildSyncB64(t *testing.T, peerID, certPin string) string {
 		Type:     "parity_sync",
 		SenderID: "agent-node-x",
 		PeerID:   peerID,
-		MethodID: 6,
+		MethodID: 4,
 		CertPin:  certPin,
 	}
 	raw, err := json.Marshal(pkt)
@@ -210,13 +212,13 @@ func TestSharedListenerTargetPortAuthorization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := fmt.Sprintf("RELAY 127.0.0.1:%s SAHAND/1.0\r\nX-Tunnel-Mode: tcp-relay\r\n%sX-Target-Port: %s\r\n\r\n", disallowed, authLine, disallowed)
+	req := fmt.Sprintf("CONNECT 127.0.0.1:%s HTTP/1.1\r\nHost: x\r\n%s\r\n", disallowed, authLine)
 	if resp := sendRaw(t, addr, req); !strings.HasPrefix(resp, "HTTP/1.1 403") {
 		t.Fatalf("expected 403 for disallowed port, got %q", resp)
 	}
 
 	// Allowed port without credential.
-	req = fmt.Sprintf("RELAY 127.0.0.1:%s SAHAND/1.0\r\nX-Tunnel-Mode: tcp-relay\r\nX-Target-Port: %s\r\n\r\n", allowed, allowed)
+	req = fmt.Sprintf("CONNECT 127.0.0.1:%s HTTP/1.1\r\nHost: x\r\n\r\n", allowed)
 	if resp := sendRaw(t, addr, req); !strings.HasPrefix(resp, "HTTP/1.1 403") {
 		t.Fatalf("expected 403 for unauthenticated relay, got %q", resp)
 	}
@@ -232,7 +234,7 @@ func TestSharedListenerTargetPortAuthorization(t *testing.T) {
 	}
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
-	req = fmt.Sprintf("RELAY 127.0.0.1:%s SAHAND/1.0\r\nX-Tunnel-Mode: tcp-relay\r\n%sX-Target-Port: %s\r\n\r\n", allowed, authLine, allowed)
+	req = fmt.Sprintf("CONNECT 127.0.0.1:%s HTTP/1.1\r\nHost: x\r\n%s\r\n", allowed, authLine)
 	if _, err := c.Write([]byte(req)); err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +266,7 @@ func TestSharedListenerProbeRequiresAuth(t *testing.T) {
 	addr, stop := startSharedTunnelListener(t, peer.ID, tc)
 	defer stop()
 
-	req := "RELAY probe:1 SAHAND/1.0\r\nX-Tunnel-Mode: tcp-relay\r\nX-Target-Port: probe:1\r\n\r\n"
+	req := "CONNECT probe:1 HTTP/1.1\r\nHost: x\r\n\r\n"
 	if resp := sendRaw(t, addr, req); !strings.HasPrefix(resp, "HTTP/1.1 403") {
 		t.Fatalf("expected 403 for unauthenticated probe, got %q", resp)
 	}
@@ -272,7 +274,7 @@ func TestSharedListenerProbeRequiresAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req = "RELAY probe:1 SAHAND/1.0\r\nX-Tunnel-Mode: tcp-relay\r\n" + authLine + "X-Target-Port: probe:1\r\n\r\n"
+	req = "CONNECT probe:1 HTTP/1.1\r\nHost: x\r\n" + authLine + "\r\n"
 	if resp := sendRaw(t, addr, req); !strings.Contains(resp, "200") {
 		t.Fatalf("expected authenticated probe to succeed, got %q", resp)
 	}
@@ -313,8 +315,10 @@ func TestFingerprintChangedMethodsLoopbackProbe(t *testing.T) {
 	}
 }
 
-// The real clients of methods 04–08 must authenticate against the shared
-// listener (probe + parity sync).
+// The real clients of methods 04, 06 and 08 (TCP fallback) must authenticate
+// against the shared tunnel listener (probe + parity sync): 04 with the HTTP
+// CONNECT text request, 06/08 with the binary framing. 05 (ShadowTLS v3) and
+// 07 (Trojan) have their own listeners, see shadowtls_test.go / trojan_test.go.
 func TestSharedListenerRealClientsAuthenticate(t *testing.T) {
 	peer, _ := setupWSSTestEnv(t)
 	type probeFn func(ServerPeer, TunnelConfig, string) MethodResult
@@ -323,9 +327,7 @@ func TestSharedListenerRealClientsAuthenticate(t *testing.T) {
 		probe probeFn
 	}{
 		{4, probeHTTPConnect},
-		{5, probeHTTPSProxy},
 		{6, probeTCPRelay},
-		{7, probeTLSStream},
 		{8, probeQUICTCPFallback},
 	}
 	for _, c := range cases {
@@ -342,9 +344,7 @@ func TestSharedListenerRealClientsAuthenticate(t *testing.T) {
 		ln := raw
 		if c.id != 6 {
 			protos := []string{"http/1.1"}
-			if c.id == 7 {
-				protos = []string{"h2", "http/1.1"}
-			} else if c.id == 8 {
+			if c.id == 8 {
 				protos = quicTCPFallbackALPN
 			}
 			ln = tls.NewListener(raw, &tls.Config{Certificates: []tls.Certificate{localCert}, MinVersion: tls.VersionTLS12, NextProtos: protos})
@@ -357,11 +357,15 @@ func TestSharedListenerRealClientsAuthenticate(t *testing.T) {
 			_ = ln.Close()
 			t.Fatalf("method %d: authenticated probe failed: %s", c.id, res.ErrorReason)
 		}
-		if c.id != 8 { // method 08 sync goes over QUIC first; generic path covered by 04–07
-			if !pushParitySyncOverMethod(peer, tc, 5) {
-				_ = ln.Close()
-				t.Fatalf("method %d: authenticated parity sync failed", c.id)
-			}
+		syncOK := false
+		if c.id == 8 { // QUIC is not listening here: exercise the TCP fallback sync directly
+			syncOK = pushQUICTCPFallbackParitySync(peer, tc, 5)
+		} else {
+			syncOK = pushParitySyncOverMethod(peer, tc, 5)
+		}
+		if !syncOK {
+			_ = ln.Close()
+			t.Fatalf("method %d: authenticated parity sync failed", c.id)
 		}
 		_ = ln.Close()
 	}

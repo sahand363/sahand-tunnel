@@ -22,17 +22,21 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/crypto/chacha20"
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
 const (
-	// Wire version 2: no cleartext magic. The first 3 bytes of every frame
-	// (envelope, handshake, UDP_FALLBACK header, self-test) are per-packet
-	// random. The version is bound inside the crypto instead: it is the first
-	// byte of the AEAD associated data and part of the handshake HMAC domain,
-	// so v1 and v2 peers simply fail authentication against each other.
-	sahandRawVersion byte = 0x02
-	rawPrefixLen          = 3
+	// Wire version 3: no cleartext field at all.
+	//   data envelope = HP(sid|epoch|seq) || AEAD(type | payload [| pad])
+	//     where HP is a QUIC-style header-protection mask (ChaCha20 keyed by a
+	//     per-peer HP key, nonce/counter taken from a 16-byte ciphertext sample);
+	//   handshake     = salt(16) || ChaCha20(kind|sid|ts|padLen|pub|pad) || HMAC tag(16)
+	//     with random-length padding, so it has neither fixed bytes nor size;
+	//   UDP_FALLBACK  = 8 random bytes || envelope.
+	// The version is bound into the AEAD associated data and the handshake
+	// MAC domain, so v2 and v3 peers simply fail authentication.
+	sahandRawVersion byte = 0x03
 
 	// Explicit transport selection modes
 	RawTransportModeAuto  = "auto"
@@ -74,9 +78,19 @@ const (
 	rawARQPortParitySync uint16 = 0xFFFF
 
 	rawTCPHeaderLen      = 20
-	rawEnvelopeHeaderLen = 18
+	rawEnvelopeHeaderLen = 14 // protected: sid(4) | epoch(2) | seq(8)
+	rawEnvelopeMinLen    = rawEnvelopeHeaderLen + 1 + chacha20poly1305.Overhead
+	rawHPSampleLen       = 16
 	rawUDPFrameHeaderLen = 8
 	rawARQHeaderLen      = 17
+
+	// Handshake v3 layout sizes
+	rawHSSaltLen       = 16
+	rawHSTagLen        = 16
+	rawHSInnerFixedLen = 1 + 4 + 8 + 2 + 32 // kind | sid | ts | padLen | pub
+	rawHandshakeMinLen = rawHSSaltLen + rawHSInnerFixedLen + rawHSTagLen
+	rawHandshakePadCap = 512
+	rawHandshakeMaxLen = rawHandshakeMinLen + rawHandshakePadCap
 
 	// MTU & Buffer bounds (clamped to prevent IP fragmentation over PPPoE/GRE/VPN)
 	rawMaxWireMTU          = 1280
@@ -84,6 +98,18 @@ const (
 	rawRekeyPacketInterval = 32768
 	rawStreamBufferCap     = 256
 	rawSessionIdleTTL      = 90 * time.Second
+)
+
+// Padding knobs (wire v3). Handshake packets get [rawHandshakePadMin,
+// rawHandshakePadMax] random bytes; the first rawPaddedLeadingFrames ARQ
+// frames of every session get [0, rawLeadingFramePadMax] random bytes after
+// the length-delimited ARQ frame (ignored by the decoder). Both stay well
+// inside rawMaxWireMTU.
+var (
+	rawHandshakePadMin     = 8
+	rawHandshakePadMax     = 200
+	rawPaddedLeadingFrames = uint64(16)
+	rawLeadingFramePadMax  = 96
 )
 
 var rawPacketBufPool = sync.Pool{
@@ -517,15 +543,12 @@ func newRawIPSocketBackend(listenIP string, port int, peerIP net.IP) (*rawIPSock
 }
 
 func (b *rawIPSocketBackend) verifySelfTest() error {
-	var token [16]byte
-	if _, err := io.ReadFull(rand.Reader, token[:]); err != nil {
+	// The self-test probe is fully random (loopback only, never on the
+	// wire to the peer) and recognised by exact byte equality.
+	probeWire := make([]byte, rawEnvelopeMinLen+16+randomIntN(32))
+	if _, err := io.ReadFull(rand.Reader, probeWire); err != nil {
 		return err
 	}
-
-	probeWire := make([]byte, rawEnvelopeHeaderLen+len(token))
-	fillRawRandomPrefix(probeWire)
-	probeWire[3] = rawPktSelfTest
-	copy(probeWire[rawEnvelopeHeaderLen:], token[:])
 
 	loopbackDst := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: int(b.localPort)}
 	if err := b.SendPacket(loopbackDst, 1, 1, rawTCPFlagPSH|rawTCPFlagACK, probeWire); err != nil {
@@ -538,9 +561,7 @@ func (b *rawIPSocketBackend) verifySelfTest() error {
 		if err != nil {
 			return fmt.Errorf("self-test raw receive failed: %w", err)
 		}
-		if len(pkt.Payload) == len(probeWire) &&
-			pkt.Payload[3] == rawPktSelfTest &&
-			subtle.ConstantTimeCompare(pkt.Payload[rawEnvelopeHeaderLen:], token[:]) == 1 {
+		if subtle.ConstantTimeCompare(pkt.Payload, probeWire) == 1 {
 			return nil
 		}
 	}
@@ -662,11 +683,8 @@ func (b *rawIPSocketBackend) receiveInternal(deadline time.Time, allowSelfTest b
 		}
 
 		// 4. Minimum envelope length (authenticity is checked by the HMAC/AEAD layer;
-		// there is deliberately no cleartext magic to match on)
-		if len(pkt.Payload) < rawEnvelopeHeaderLen {
-			continue
-		}
-		if !allowSelfTest && pkt.Payload[3] == rawPktSelfTest {
+		// there is deliberately no cleartext field to match on)
+		if len(pkt.Payload) < rawEnvelopeMinLen {
 			continue
 		}
 
@@ -750,7 +768,7 @@ func (u *udpFallbackBackend) LocalPort() uint16 {
 	return u.localPort
 }
 
-func (u *udpFallbackBackend) SendPacket(dstAddr *net.UDPAddr, seq, _ uint32, flags byte, payload []byte) error {
+func (u *udpFallbackBackend) SendPacket(dstAddr *net.UDPAddr, _, _ uint32, _ byte, payload []byte) error {
 	if u.closed.Load() || dstAddr == nil {
 		return net.ErrClosed
 	}
@@ -758,11 +776,13 @@ func (u *udpFallbackBackend) SendPacket(dstAddr *net.UDPAddr, seq, _ uint32, fla
 		return errors.New("UDP_FALLBACK frame exceeds MTU")
 	}
 
-	// 8-byte UDP_FALLBACK transport header: [Random:3][Flags:1][Seq:4][Payload...]
+	// 8-byte UDP_FALLBACK header is pure random since wire v3: the emulated
+	// TCP flags/seq (constant-looking, e.g. SYN on every handshake) are no
+	// longer sent; the receiver never relied on them.
 	frame := make([]byte, rawUDPFrameHeaderLen+len(payload))
-	fillRawRandomPrefix(frame)
-	frame[3] = flags
-	binary.BigEndian.PutUint32(frame[4:8], seq)
+	if _, err := io.ReadFull(rand.Reader, frame[:rawUDPFrameHeaderLen]); err != nil {
+		return err
+	}
 	copy(frame[rawUDPFrameHeaderLen:], payload)
 
 	_, err := u.udpConn.WriteToUDP(frame, dstAddr)
@@ -788,19 +808,15 @@ func (u *udpFallbackBackend) ReceivePacket(deadline time.Time) (rawInboundPacket
 		if err != nil {
 			return empty, err
 		}
-		if n < rawUDPFrameHeaderLen+rawEnvelopeHeaderLen {
+		if n < rawUDPFrameHeaderLen+rawEnvelopeMinLen {
 			continue
 		}
-		flags := buf[3]
-		seq := binary.BigEndian.Uint32(buf[4:8])
 		payload := make([]byte, n-rawUDPFrameHeaderLen)
 		copy(payload, buf[rawUDPFrameHeaderLen:n])
 
 		return rawInboundPacket{
 			Payload:    payload,
 			SenderAddr: cloneUDPAddr(rAddr),
-			TCPSeq:     seq,
-			TCPFlags:   flags,
 		}, nil
 	}
 }
@@ -906,6 +922,7 @@ type rawSecurityBox struct {
 	prevTxKey   [32]byte
 	prevRxKey   [32]byte
 	hasPrev     bool
+	hpKey       [32]byte // per-peer header-protection key (wire v3)
 	txSeq       atomic.Uint64
 	replay      rawReplayFilter
 }
@@ -954,6 +971,7 @@ func newRawSecurityBox(sessionID uint32, sharedSecret []byte, authKey []byte, is
 		currentEp:   1,
 		txKey:       txK,
 		rxKey:       rxK,
+		hpKey:       rawHeaderProtectionKey(authKey),
 	}
 }
 
@@ -970,17 +988,60 @@ func (sb *rawSecurityBox) RotateEpoch(newEpoch uint16) {
 	sb.txKey, sb.rxKey = deriveRawEpochKeys(sb.baseSecret, newEpoch, sb.isInitiator)
 }
 
-// fillRawRandomPrefix overwrites the former magic/version bytes with random
-// data so there is no fixed-offset constant on the wire.
-func fillRawRandomPrefix(b []byte) {
-	if len(b) < rawPrefixLen {
-		return
+// rawHeaderProtectionKey derives the per-peer key for the QUIC-style header
+// protection mask. It is per-peer rather than per-session so the server can
+// unmask the session ID to demultiplex before it knows which session a
+// packet belongs to; confidentiality and integrity of the contents still rest
+// on the per-session AEAD keys (the unmasked header is AEAD associated data).
+func rawHeaderProtectionKey(authKey []byte) [32]byte {
+	var k [32]byte
+	mac := hmac.New(sha256.New, authKey)
+	_, _ = mac.Write([]byte("sahand-raw-header-protection-v3"))
+	copy(k[:], mac.Sum(nil))
+	return k
+}
+
+// rawHeaderMask computes the 14-byte header-protection mask from a 16-byte
+// ciphertext sample, exactly like QUIC's ChaCha20 header protection
+// (RFC 9001 5.4.4): counter = sample[0:4] LE, nonce = sample[4:16].
+func rawHeaderMask(hpKey *[32]byte, sample []byte) ([rawEnvelopeHeaderLen]byte, error) {
+	var mask [rawEnvelopeHeaderLen]byte
+	if len(sample) < rawHPSampleLen {
+		return mask, errors.New("header protection sample too short")
 	}
-	if _, err := io.ReadFull(rand.Reader, b[:rawPrefixLen]); err != nil {
-		// crypto/rand failure is fatal elsewhere; fall back to time-derived bytes
-		n := uint64(time.Now().UnixNano())
-		b[0], b[1], b[2] = byte(n), byte(n>>8), byte(n>>16)
+	c, err := chacha20.NewUnauthenticatedCipher(hpKey[:], sample[4:16])
+	if err != nil {
+		return mask, err
 	}
+	c.SetCounter(binary.LittleEndian.Uint32(sample[0:4]))
+	c.XORKeyStream(mask[:], mask[:])
+	return mask, nil
+}
+
+// rawUnprotectHeader returns the cleartext sid|epoch|seq header of a wire v3
+// envelope.
+func rawUnprotectHeader(hpKey *[32]byte, wire []byte) ([rawEnvelopeHeaderLen]byte, error) {
+	var hdr [rawEnvelopeHeaderLen]byte
+	if len(wire) < rawEnvelopeMinLen {
+		return hdr, errors.New("raw envelope too short")
+	}
+	mask, err := rawHeaderMask(hpKey, wire[rawEnvelopeHeaderLen:rawEnvelopeHeaderLen+rawHPSampleLen])
+	if err != nil {
+		return hdr, err
+	}
+	for i := range hdr {
+		hdr[i] = wire[i] ^ mask[i]
+	}
+	return hdr, nil
+}
+
+// rawPeekSessionID unmasks only the session ID (server demultiplexing).
+func rawPeekSessionID(hpKey *[32]byte, wire []byte) (uint32, bool) {
+	hdr, err := rawUnprotectHeader(hpKey, wire)
+	if err != nil {
+		return 0, false
+	}
+	return binary.BigEndian.Uint32(hdr[0:4]), true
 }
 
 // rawEnvelopeAAD binds the wire version into the AEAD associated data.
@@ -1038,27 +1099,40 @@ func (sb *rawSecurityBox) SealEnvelope(pktType byte, plaintext []byte) ([]byte, 
 	}
 
 	var hdr [rawEnvelopeHeaderLen]byte
-	fillRawRandomPrefix(hdr[:])
-	hdr[3] = pktType
-	binary.BigEndian.PutUint32(hdr[4:8], sid)
-	binary.BigEndian.PutUint16(hdr[8:10], ep)
-	binary.BigEndian.PutUint64(hdr[10:18], seq)
+	binary.BigEndian.PutUint32(hdr[0:4], sid)
+	binary.BigEndian.PutUint16(hdr[4:6], ep)
+	binary.BigEndian.PutUint64(hdr[6:14], seq)
+
+	// The packet type travels inside the AEAD plaintext.
+	inner := make([]byte, 1+len(plaintext))
+	inner[0] = pktType
+	copy(inner[1:], plaintext)
 
 	nonce := buildRawAEADNonce(ep, initFlag, seq)
-	out := make([]byte, rawEnvelopeHeaderLen, rawEnvelopeHeaderLen+len(plaintext)+aead.Overhead())
-	copy(out, hdr[:])
-	out = aead.Seal(out, nonce[:], plaintext, rawEnvelopeAAD(hdr[:]))
+	out := make([]byte, rawEnvelopeHeaderLen, rawEnvelopeHeaderLen+len(inner)+aead.Overhead())
+	out = aead.Seal(out, nonce[:], inner, rawEnvelopeAAD(hdr[:]))
+
+	mask, err := rawHeaderMask(&sb.hpKey, out[rawEnvelopeHeaderLen:rawEnvelopeHeaderLen+rawHPSampleLen])
+	if err != nil {
+		return nil, 0, err
+	}
+	for i := range hdr {
+		out[i] = hdr[i] ^ mask[i]
+	}
 	return out, seq, nil
 }
 
 func (sb *rawSecurityBox) OpenEnvelope(wire []byte) (byte, []byte, uint64, error) {
-	if len(wire) < rawEnvelopeHeaderLen+chacha20poly1305.Overhead {
+	if len(wire) < rawEnvelopeMinLen {
 		return 0, nil, 0, errors.New("raw envelope too short")
 	}
-	pktType := wire[3]
-	sid := binary.BigEndian.Uint32(wire[4:8])
-	ep := binary.BigEndian.Uint16(wire[8:10])
-	seq := binary.BigEndian.Uint64(wire[10:18])
+	hdr, err := rawUnprotectHeader(&sb.hpKey, wire)
+	if err != nil {
+		return 0, nil, 0, err
+	}
+	sid := binary.BigEndian.Uint32(hdr[0:4])
+	ep := binary.BigEndian.Uint16(hdr[4:6])
+	seq := binary.BigEndian.Uint64(hdr[6:14])
 
 	sb.mu.RLock()
 	expectedSID := sb.sessionID
@@ -1093,8 +1167,8 @@ func (sb *rawSecurityBox) OpenEnvelope(wire []byte) (byte, []byte, uint64, error
 	}
 
 	nonce := buildRawAEADNonce(ep, senderIsInitiator, seq)
-	plaintext, err := aead.Open(nil, nonce[:], wire[rawEnvelopeHeaderLen:], rawEnvelopeAAD(wire[:rawEnvelopeHeaderLen]))
-	if err != nil {
+	inner, err := aead.Open(nil, nonce[:], wire[rawEnvelopeHeaderLen:], rawEnvelopeAAD(hdr[:]))
+	if err != nil || len(inner) < 1 {
 		return 0, nil, 0, errors.New("AEAD authentication failed")
 	}
 
@@ -1102,59 +1176,127 @@ func (sb *rawSecurityBox) OpenEnvelope(wire []byte) (byte, []byte, uint64, error
 		return 0, nil, 0, errors.New("replayed or duplicate packet rejected")
 	}
 
-	return pktType, plaintext, seq, nil
+	return inner[0], inner[1:], seq, nil
 }
 
 // ============================================================================
 // MUTUAL X25519 HANDSHAKE FRAMES
 // ============================================================================
 
-const rawHandshakeFrameLen = 78
+func rawHandshakeKeys(authKey, salt []byte) (encKey [32]byte, macKey [32]byte) {
+	m1 := hmac.New(sha256.New, authKey)
+	_, _ = m1.Write([]byte("sahand-raw-hs-enc-v3:"))
+	_, _ = m1.Write(salt)
+	copy(encKey[:], m1.Sum(nil))
+	m2 := hmac.New(sha256.New, authKey)
+	_, _ = m2.Write([]byte("sahand-raw-hs-mac-v3"))
+	copy(macKey[:], m2.Sum(nil))
+	return encKey, macKey
+}
 
+func rawHandshakeXOR(encKey *[32]byte, buf []byte) error {
+	var nonce [12]byte // encKey is unique per random salt
+	c, err := chacha20.NewUnauthenticatedCipher(encKey[:], nonce[:])
+	if err != nil {
+		return err
+	}
+	c.XORKeyStream(buf, buf)
+	return nil
+}
+
+func rawHandshakeTag(macKey *[32]byte, salt, body []byte) []byte {
+	mac := hmac.New(sha256.New, macKey[:])
+	_, _ = mac.Write([]byte{sahandRawVersion})
+	_, _ = mac.Write(salt)
+	_, _ = mac.Write(body)
+	return mac.Sum(nil)[:rawHSTagLen]
+}
+
+// buildRawHandshakePacket emits a wire v3 handshake packet:
+//
+//	salt(16) || ChaCha20_k(salt)(kind | sid | ts | padLen | pub | pad) || HMAC(...)[:16]
+//
+// Every byte is uniformly random to an observer and the length varies with
+// the random padding.
 func buildRawHandshakePacket(pktType byte, sessionID uint32, pubKey []byte, authKey []byte) ([]byte, error) {
+	return buildRawHandshakePacketPadded(pktType, sessionID, pubKey, authKey,
+		rawHandshakePadMin+randomIntN(rawHandshakePadMax-rawHandshakePadMin+1))
+}
+
+func buildRawHandshakePacketPadded(pktType byte, sessionID uint32, pubKey []byte, authKey []byte, padLen int) ([]byte, error) {
 	if len(pubKey) != 32 || len(authKey) == 0 {
 		return nil, errors.New("invalid handshake key material")
 	}
-	buf := make([]byte, rawHandshakeFrameLen)
-	fillRawRandomPrefix(buf)
-	buf[3] = pktType
-	binary.BigEndian.PutUint32(buf[4:8], sessionID)
-	binary.BigEndian.PutUint64(buf[8:16], uint64(time.Now().Unix()))
-	copy(buf[16:48], pubKey)
+	if padLen < 0 {
+		padLen = 0
+	}
+	if padLen > rawHandshakePadCap {
+		padLen = rawHandshakePadCap
+	}
+	buf := make([]byte, rawHandshakeMinLen+padLen)
+	salt := buf[:rawHSSaltLen]
+	body := buf[rawHSSaltLen : len(buf)-rawHSTagLen]
+	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
+		return nil, err
+	}
+	body[0] = pktType
+	binary.BigEndian.PutUint32(body[1:5], sessionID)
+	binary.BigEndian.PutUint64(body[5:13], uint64(time.Now().Unix()))
+	binary.BigEndian.PutUint16(body[13:15], uint16(padLen))
+	copy(body[15:47], pubKey)
+	if padLen > 0 {
+		if _, err := io.ReadFull(rand.Reader, body[rawHSInnerFixedLen:]); err != nil {
+			return nil, err
+		}
+	}
 
-	mac := hmac.New(sha256.New, authKey)
-	_, _ = mac.Write([]byte("sahand-raw-x25519-hs-v2:"))
-	_, _ = mac.Write(buf[:48])
-	sum := mac.Sum(nil)
-	copy(buf[48:78], sum[:30])
+	encKey, macKey := rawHandshakeKeys(authKey, salt)
+	defer clear(encKey[:])
+	defer clear(macKey[:])
+	if err := rawHandshakeXOR(&encKey, body); err != nil {
+		return nil, err
+	}
+	copy(buf[len(buf)-rawHSTagLen:], rawHandshakeTag(&macKey, salt, body))
 	return buf, nil
 }
 
 func parseAndVerifyRawHandshakePacket(wire []byte, authKey []byte) (byte, uint32, []byte, error) {
-	if len(wire) < rawHandshakeFrameLen || len(authKey) == 0 {
+	if len(wire) < rawHandshakeMinLen || len(authKey) == 0 {
 		return 0, 0, nil, errors.New("handshake packet too short")
 	}
-	pktType := wire[3]
+	if len(wire) > rawHandshakeMaxLen {
+		return 0, 0, nil, errors.New("handshake packet too long")
+	}
+	salt := wire[:rawHSSaltLen]
+	encKey, macKey := rawHandshakeKeys(authKey, salt)
+	defer clear(encKey[:])
+	defer clear(macKey[:])
+
+	sealedBody := wire[rawHSSaltLen : len(wire)-rawHSTagLen]
+	if subtle.ConstantTimeCompare(wire[len(wire)-rawHSTagLen:], rawHandshakeTag(&macKey, salt, sealedBody)) != 1 {
+		return 0, 0, nil, errors.New("handshake HMAC authentication failed")
+	}
+	body := append([]byte(nil), sealedBody...)
+	if err := rawHandshakeXOR(&encKey, body); err != nil {
+		return 0, 0, nil, err
+	}
+
+	pktType := body[0]
 	if pktType != rawPktHandshakeInit && pktType != rawPktHandshakeResp {
 		return 0, 0, nil, errors.New("unexpected handshake packet type")
 	}
-	sessionID := binary.BigEndian.Uint32(wire[4:8])
-	ts := int64(binary.BigEndian.Uint64(wire[8:16]))
+	if padLen := int(binary.BigEndian.Uint16(body[13:15])); rawHandshakeMinLen+padLen != len(wire) {
+		return 0, 0, nil, errors.New("handshake padding length mismatch")
+	}
+	sessionID := binary.BigEndian.Uint32(body[1:5])
+	ts := int64(binary.BigEndian.Uint64(body[5:13]))
 	diff := time.Now().Unix() - ts
 	if diff < -wssAuthSkewWindowSec || diff > wssAuthSkewWindowSec {
 		return 0, 0, nil, errors.New("handshake timestamp out of window")
 	}
 
-	mac := hmac.New(sha256.New, authKey)
-	_, _ = mac.Write([]byte("sahand-raw-x25519-hs-v2:"))
-	_, _ = mac.Write(wire[:48])
-	expected := mac.Sum(nil)[:30]
-	if subtle.ConstantTimeCompare(wire[48:78], expected) != 1 {
-		return 0, 0, nil, errors.New("handshake HMAC authentication failed")
-	}
-
 	pubKey := make([]byte, 32)
-	copy(pubKey, wire[16:48])
+	copy(pubKey, body[15:47])
 	return pktType, sessionID, pubKey, nil
 }
 
@@ -1466,7 +1608,8 @@ type rawARQSession struct {
 	stopCh       chan struct{}
 	closed       atomic.Bool
 
-	txHook atomic.Pointer[rawTxHookFunc]
+	txHook   atomic.Pointer[rawTxHookFunc]
+	txFrames atomic.Uint64 // ARQ frames sent (drives leading-frame padding)
 }
 
 func newRawARQSession(
@@ -1567,6 +1710,16 @@ func (s *rawARQSession) sendEncryptedARQFrame(frame rawARQFrame) error {
 	}
 
 	rawFrame := encodeRawARQFrame(frame)
+	if s.txFrames.Add(1) <= rawPaddedLeadingFrames && rawLeadingFramePadMax > 0 {
+		// Trailing random padding after the length-delimited ARQ frame hides
+		// the fixed sizes of the session's first frames (open, probe, ping).
+		if padLen := randomIntN(rawLeadingFramePadMax + 1); padLen > 0 {
+			pad := make([]byte, padLen)
+			if _, err := io.ReadFull(rand.Reader, pad); err == nil {
+				rawFrame = append(rawFrame, pad...)
+			}
+		}
+	}
 	wire, pktSeq, err := s.sec.SealEnvelope(rawPktData, rawFrame)
 	if err != nil {
 		return err
@@ -1787,7 +1940,7 @@ func (s *rawARQSession) handleServerStream(st *rawMuxStream, targetPort uint16) 
 		if rem := s.remoteAddr.Load(); rem != nil {
 			remoteHost = rem.IP.String()
 		}
-		handleWebTransportParitySyncStream(st, s.peer.ID, remoteHost)
+		_ = handleWebTransportParitySyncStream(st, s.peer, remoteHost)
 		return
 	}
 
@@ -1974,7 +2127,7 @@ func (s *rawARQSession) startClientReadAndKeepaliveLoop() {
 			if err != nil {
 				return
 			}
-			if len(pkt.Payload) >= rawEnvelopeHeaderLen {
+			if len(pkt.Payload) >= rawEnvelopeMinLen {
 				s.handleIncomingWireEnvelope(pkt.Payload, pkt.SenderAddr)
 			}
 		}
@@ -2046,6 +2199,7 @@ type rawServerMux struct {
 	sessions map[uint32]*rawARQSession
 	stopCh   chan struct{}
 	closed   atomic.Bool
+	hpKey    atomic.Pointer[[32]byte] // set on the first authenticated handshake
 }
 
 type rawServerCloser struct {
@@ -2151,21 +2305,27 @@ func (sm *rawServerMux) serveLoop() {
 		if err != nil {
 			return
 		}
-		if len(pkt.Payload) < rawEnvelopeHeaderLen {
+		if len(pkt.Payload) < rawEnvelopeMinLen {
 			continue
 		}
 
-		if len(pkt.Payload) == rawHandshakeFrameLen && pkt.Payload[3] == rawPktHandshakeInit {
+		// Wire v3 has no cleartext type: first try to unmask a session ID
+		// belonging to a live session, otherwise treat the packet as a
+		// candidate handshake (authenticated by its HMAC tag).
+		if hp := sm.hpKey.Load(); hp != nil {
+			if sid, ok := rawPeekSessionID(hp, pkt.Payload); ok {
+				sm.mu.RLock()
+				sess := sm.sessions[sid]
+				sm.mu.RUnlock()
+				if sess != nil {
+					sess.handleIncomingWireEnvelope(pkt.Payload, pkt.SenderAddr)
+					continue
+				}
+			}
+		}
+
+		if len(pkt.Payload) >= rawHandshakeMinLen && len(pkt.Payload) <= rawHandshakeMaxLen {
 			sm.handleHandshakeInit(pkt)
-			continue
-		}
-
-		sid := binary.BigEndian.Uint32(pkt.Payload[4:8])
-		sm.mu.RLock()
-		sess := sm.sessions[sid]
-		sm.mu.RUnlock()
-		if sess != nil {
-			sess.handleIncomingWireEnvelope(pkt.Payload, pkt.SenderAddr)
 		}
 	}
 }
@@ -2180,10 +2340,12 @@ func (sm *rawServerMux) handleHandshakeInit(pkt rawInboundPacket) {
 		return
 	}
 
-	_, sessionID, cliPubBytes, err := parseAndVerifyRawHandshakePacket(pkt.Payload, authKey)
-	if err != nil {
+	hsType, sessionID, cliPubBytes, err := parseAndVerifyRawHandshakePacket(pkt.Payload, authKey)
+	if err != nil || hsType != rawPktHandshakeInit {
 		return
 	}
+	hp := rawHeaderProtectionKey(authKey)
+	sm.hpKey.Store(&hp)
 
 	curve := ecdh.X25519()
 	cliPub, err := curve.NewPublicKey(cliPubBytes)

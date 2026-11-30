@@ -1090,7 +1090,7 @@ func (rt *spoofWGRuntime) handleIncomingConn(conn net.Conn) {
 		if _, err := conn.Write([]byte{0x00}); err != nil {
 			return
 		}
-		handleWebTransportParitySyncStream(conn, rt.peer.ID, remoteHost)
+		_ = handleWebTransportParitySyncStream(conn, rt.peer, remoteHost)
 
 	case spoofWGCmdTCP:
 		if !rt.tunnel.Enabled {

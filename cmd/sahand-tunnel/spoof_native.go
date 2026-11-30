@@ -1,14 +1,12 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -20,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -29,6 +28,25 @@ import (
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
+
+// Method 27 — "Spoof Pipe (external spoof-tunnel core)".
+//
+// What this really is: Sahand does NOT craft spoofed packets itself. The IP
+// spoofing is done by the external `spoof` program (spoof-tunnel, pinned
+// release + SHA-256, see installOfficialSpoofBinary in spoof_wg.go) that runs
+// as the systemd unit spoof-core-m27. Sahand writes its config, starts it, and
+// speaks its own framed protocol through the local UDP ports it exposes:
+//
+//	Master (local role):  Sahand -> 127.0.0.1:CorePort -> spoof core --spoofed--> Agent:SpoofListenPort
+//	Agent (remote role):  spoof core -> 127.0.0.1:AdapterPort -> Sahand -> 127.0.0.1:<ForwardPort>
+//
+// Adapters: "wireguard" runs kernel WireGuard (wg-quick@wg-spoof27) over the
+// pipe and a TCP overlay inside it, authenticated with carrierSignToken. The
+// "pure", "quic" and "noise" values all use the same UDP envelope: an
+// HMAC-authenticated handshake with the pairing-derived key, then
+// ChaCha20-Poly1305 with a per-session replay window. There is no QUIC and no
+// Noise protocol (and no forward secrecy); the two names are kept only so
+// existing configs and bundles stay valid.
 
 // Isolated paths & service names for Method 27 (never collides with Method 26's /etc/spoof or wg-spoof)
 var (
@@ -67,7 +85,31 @@ const (
 	m27OverlayCmdSync  byte = 0x02
 	m27OverlayCmdTCP   byte = 0x03
 	m27OverlayCmdUDP   byte = 0x04
+
+	m27OverlayAuthLabel = "m27-overlay"    // carrierSignToken label for the WireGuard overlay header
+	m27MaxPendingChunks = 1024             // per-stream reorder buffer cap (no retransmission exists)
+	m27MaxNoiseSessions = 1024             // cap on live UDP envelope sessions per peer
+	m27NoiseSessionIdle = 10 * time.Minute // idle envelope sessions are pruned after this
 )
+
+// wg-quick accepts only these interface names; anything else could escape
+// /etc/wireguard when used as a file name or a systemd unit instance.
+var spoofM27IfaceRe = regexp.MustCompile(`^[A-Za-z0-9_=+.-]{1,15}$`)
+
+func spoofM27IfaceOK(name string) bool {
+	return spoofM27IfaceRe.MatchString(name) && !strings.HasPrefix(name, "-") && !strings.Contains(name, "..") && name != "."
+}
+
+// spoofM27WGKeyOK accepts exactly one base64 WireGuard key (44 chars, 32 bytes)
+// and nothing else, so a key can never smuggle extra lines into a wg-quick
+// config (wg-quick runs PostUp/PreUp lines as root).
+func spoofM27WGKeyOK(k string) bool {
+	if len(k) != 44 || strings.ContainsAny(k, " \t\r\n") {
+		return false
+	}
+	raw, err := base64.StdEncoding.DecodeString(k)
+	return err == nil && len(raw) == 32
+}
 
 var spoofM27Modes = []string{"pure", "wireguard", "quic", "noise"}
 
@@ -130,6 +172,9 @@ func (rb *m27StreamReorderBuffer) InsertAndDrain(seq uint32, payload []byte) [][
 
 	if seq < rb.nextSeq {
 		return nil
+	}
+	if seq != rb.nextSeq && len(rb.pending) >= m27MaxPendingChunks {
+		return nil // bounded memory: a gap that never fills cannot grow the buffer forever
 	}
 	rb.pending[seq] = cp
 	var ready [][]byte
@@ -248,7 +293,7 @@ func applySpoofNativeRoleDefaults(s *SpoofNativeConfig) {
 	if s.MaxLossPct < 0 || s.MaxLossPct > 100 {
 		s.MaxLossPct = 20
 	}
-	if strings.TrimSpace(s.WGInterface) == "" || s.WGInterface == spoofIface {
+	if !spoofM27IfaceOK(s.WGInterface) || s.WGInterface == spoofIface {
 		s.WGInterface = spoofM27Iface
 	}
 
@@ -394,10 +439,14 @@ func (b spoofNativeBundle) validate() error {
 	case b.MTU < 576 || b.MTU > 9000:
 		return errors.New("bundle contains an invalid MTU")
 	}
+	if b.WGInterface != "" && !spoofM27IfaceOK(b.WGInterface) {
+		return errors.New("bundle contains an invalid WireGuard interface name")
+	}
+	if (b.IranWGPub != "" && !spoofM27WGKeyOK(b.IranWGPub)) || (b.ForeignWGPriv != "" && !spoofM27WGKeyOK(b.ForeignWGPriv)) {
+		return errors.New("bundle contains invalid WireGuard keys")
+	}
 	if b.Mode == "wireguard" {
-		rawPub, err1 := base64.StdEncoding.DecodeString(strings.TrimSpace(b.IranWGPub))
-		rawPriv, err2 := base64.StdEncoding.DecodeString(strings.TrimSpace(b.ForeignWGPriv))
-		if err1 != nil || err2 != nil || len(rawPub) != 32 || len(rawPriv) != 32 {
+		if b.IranWGPub == "" || b.ForeignWGPriv == "" {
 			return errors.New("bundle contains invalid WireGuard keys")
 		}
 		if !isValidIPv4String(b.WGIranIP) || !isValidIPv4String(b.WGForeignIP) || b.WGIranIP == b.WGForeignIP {
@@ -611,6 +660,9 @@ func writeSpoofNativeConfigs(s *SpoofNativeConfig) error {
 	}
 
 	if s.Mode == "wireguard" {
+		if !spoofM27WGKeyOK(s.WGPrivKey) || !spoofM27WGKeyOK(s.WGPeerPub) || !spoofM27IfaceOK(s.WGInterface) {
+			return errors.New("refusing to write the Method 27 WireGuard config: invalid key or interface name")
+		}
 		if err := os.MkdirAll(wgM27ConfDir, 0700); err != nil {
 			return err
 		}
@@ -648,6 +700,9 @@ func validateSpoofNativeReady(s *SpoofNativeConfig) error {
 	}
 	if s.Mode == "wireguard" && strings.TrimSpace(s.WGPeerPub) == "" {
 		return errors.New("peer WireGuard public key is missing (generate the Method 27 bundle on Master and import it on Agent)")
+	}
+	if s.Mode == "wireguard" && (!spoofM27WGKeyOK(s.WGPeerPub) || !spoofM27WGKeyOK(s.WGPrivKey)) {
+		return errors.New("a Method 27 WireGuard key is malformed (expected one 44-character base64 key); regenerate and re-import the bundle")
 	}
 	if s.Mode == "noise" && strings.TrimSpace(s.NoisePeerPub) == "" {
 		return errors.New("peer Noise public key is missing (generate the Method 27 bundle on Master and import it on Agent)")
@@ -691,23 +746,30 @@ func applyLinuxSpoofNativeServices(s *SpoofNativeConfig) (string, error) {
 	if err := writeSpoofNativeConfigs(s); err != nil {
 		return "", fmt.Errorf("failed to write Method 27 configs: %w", err)
 	}
-	binPath, binOK, _ := findSpoofBinaryPath()
+	// Fail closed: Method 27 never starts without the pinned, hash-verified
+	// external spoof binary, whatever Strict Real Spoof says.
+	binPath, binOK, shaOK := findSpoofBinaryPath()
 	if !binOK {
-		if s.StrictRealSpoof {
-			return "", errors.New("the spoof binary is not installed (click 'Install Spoof Binary' first); refused because Strict Real Spoof mode is enabled")
-		}
 		s.ServiceEnabled = false
-		return "WARNING: The 'spoof' binary is not installed! Configs were saved in /etc/spoof-m27, but REAL SPOOF IS UNAVAILABLE.", nil
+		return "", fmt.Errorf("Method 27 needs the external 'spoof' program (spoof-tunnel %s), which is not installed: click 'Install Spoof Binary' first. Configs were written to %s; nothing was started", defaultSpoofVersion, spoofM27Dir)
+	}
+	if !shaOK {
+		s.ServiceEnabled = false
+		return "", fmt.Errorf("the spoof binary at %s does not match the pinned SHA-256 of spoof-tunnel %s (%s); refusing to run it. Reinstall it with 'Install Spoof Binary'", binPath, defaultSpoofVersion, runtime.GOARCH)
+	}
+	if strings.ContainsAny(binPath, " \t\r\n\"'\\%$;") {
+		s.ServiceEnabled = false
+		return "", fmt.Errorf("refusing to put spoof binary path %q into a systemd unit (unsafe characters)", binPath)
 	}
 	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
-		s.ServiceEnabled = true
-		return fmt.Sprintf("Method 27 (%s) configuration written to %s.", strings.ToUpper(s.Mode), spoofM27Dir), nil
+		s.ServiceEnabled = false
+		return "", fmt.Errorf("configs written to %s, but spoof-core-m27 can only be started when Sahand runs as root on Linux; nothing was started", spoofM27Dir)
 	}
 
 	openSpoofM27FirewallPorts(s)
 
 	unitContent := fmt.Sprintf(`[Unit]
-Description=Sahand Method 27 Native Spoof Core (%s - %s)
+Description=Sahand Method 27 external spoof-tunnel core (%s - %s)
 After=network-online.target
 Wants=network-online.target
 
@@ -718,6 +780,12 @@ ExecStart=%s run -c %s
 Restart=always
 RestartSec=3
 LimitNOFILE=1048576
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
 
 [Install]
 WantedBy=multi-user.target
@@ -734,7 +802,7 @@ WantedBy=multi-user.target
 	_ = exec.Command("systemctl", "enable", spoofM27CoreSvc).Run()
 
 	wgIface := s.WGInterface
-	if strings.TrimSpace(wgIface) == "" || wgIface == spoofIface {
+	if !spoofM27IfaceOK(wgIface) || wgIface == spoofIface {
 		wgIface = spoofM27Iface
 	}
 	wgUnit := spoofM27WGUnitTmpl + wgIface
@@ -757,8 +825,8 @@ WantedBy=multi-user.target
 
 func stopLinuxSpoofNativeServices(s *SpoofNativeConfig) {
 	wgIface := spoofM27Iface
-	if s != nil && strings.TrimSpace(s.WGInterface) != "" && s.WGInterface != spoofIface {
-		wgIface = strings.TrimSpace(s.WGInterface)
+	if s != nil && spoofM27IfaceOK(s.WGInterface) && s.WGInterface != spoofIface {
+		wgIface = s.WGInterface
 	}
 	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
 		_ = exec.Command("systemctl", "disable", "--now", spoofM27WGUnitTmpl+wgIface).Run()
@@ -832,7 +900,7 @@ func querySpoofNativeRuntimeHealth(peerID string, s *SpoofNativeConfig) SpoofNat
 		StatusBadge:     "DISCONNECTED",
 		ActivePath:      "NONE",
 	}
-	if binOK {
+	if binOK && shaOK { // never execute a binary that failed the pinned hash check
 		if out, err := exec.Command(binPath, "--version").Output(); err == nil {
 			if v := strings.TrimSpace(string(out)); v != "" {
 				h.BinaryVersion = v
@@ -845,8 +913,8 @@ func querySpoofNativeRuntimeHealth(peerID string, s *SpoofNativeConfig) SpoofNat
 	if s != nil && s.LastError != "" {
 		h.LastError = s.LastError
 	}
-	if mode == "pure" {
-		h.SecurityNote = "Pure Spoof (Native UDP Pipe) does NOT encrypt payload data. Inner traffic should provide its own encryption (e.g., TLS/Xray/SSH), or select Spoof + WireGuard / QUIC / Noise."
+	if mode != "wireguard" {
+		h.SecurityNote = "The spoofing itself is done by the external spoof-tunnel program. Payload is sealed with ChaCha20-Poly1305 using a key derived from the pairing secret (no forward secrecy). 'quic' and 'noise' are legacy names for this same envelope: there is no QUIC or Noise protocol."
 	}
 
 	if runtime.GOOS == "linux" {
@@ -855,8 +923,8 @@ func querySpoofNativeRuntimeHealth(peerID string, s *SpoofNativeConfig) SpoofNat
 		}
 		if mode == "wireguard" {
 			iface := spoofM27Iface
-			if s != nil && strings.TrimSpace(s.WGInterface) != "" && s.WGInterface != spoofIface {
-				iface = strings.TrimSpace(s.WGInterface)
+			if s != nil && spoofM27IfaceOK(s.WGInterface) && s.WGInterface != spoofIface {
+				iface = s.WGInterface
 			}
 			if exec.Command("systemctl", "is-active", "--quiet", spoofM27WGUnitTmpl+iface).Run() == nil {
 				h.WGActive = true
@@ -910,6 +978,11 @@ func querySpoofNativeRuntimeHealth(peerID string, s *SpoofNativeConfig) SpoofNat
 		h.StatusBadge = "SPOOF UNAVAILABLE (BINARY MISSING)"
 		h.WarningBanner = "The official 'spoof' v3.0.2 binary is not installed. Click 'Install Spoof Binary' to enable Method 27."
 
+	case !shaOK:
+		h.ConnectionState = "SPOOF FAILED"
+		h.StatusBadge = "SPOOF UNAVAILABLE (BINARY SHA-256 MISMATCH)"
+		h.WarningBanner = "The installed 'spoof' binary does not match the pinned SHA-256; Method 27 will not start it. Click 'Install Spoof Binary' to reinstall."
+
 	case s != nil && len(s.SpoofIPs) == 0:
 		h.ConnectionState = "DISCONNECTED"
 		h.StatusBadge = "NO SPOOF IP CONFIGURED"
@@ -954,13 +1027,26 @@ func (s *spoofM27Stream) deliverInOrder(seq uint32, payload []byte) {
 	if len(chunks) == 0 {
 		return
 	}
+	overflow := false
 	s.closeMu.Lock()
-	defer s.closeMu.Unlock()
-	if s.closed.Load() {
-		return
+	if !s.closed.Load() {
+		for _, ch := range chunks {
+			select {
+			case s.rxCh <- ch:
+			default:
+				// Never block the shared datagram read loop (and never hold
+				// closeMu while blocked): a stream whose target stopped
+				// draining is torn down instead of stalling every stream.
+				overflow = true
+			}
+			if overflow {
+				break
+			}
+		}
 	}
-	for _, ch := range chunks {
-		s.rxCh <- ch
+	s.closeMu.Unlock()
+	if overflow {
+		s.close()
 	}
 }
 
@@ -1003,6 +1089,7 @@ type spoofM27NoiseSession struct {
 	sendNonce atomic.Uint64
 	replayWin *m27ReplayWindow
 	createdAt time.Time
+	lastSeen  atomic.Int64 // unix seconds of the last authenticated packet
 }
 
 var (
@@ -1157,11 +1244,15 @@ func startSpoofNativeServer(peer ServerPeer, tc TunnelConfig) (net.Listener, net
 
 	mode := tc.SpoofNative.Mode
 
-	if fbAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort("0.0.0.0", strconv.Itoa(tc.ListenPort))); err == nil {
-		if fbConn, err := net.ListenUDP("udp", fbAddr); err == nil {
-			configureUDPSocketBuffers(fbConn)
-			rt.fallbackUDP = fbConn
-			go rt.readDatagramLoop(fbConn, "DIRECT_FALLBACK")
+	// The public direct (unspoofed) UDP port exists only when the operator
+	// disabled Strict Real Spoof; in strict mode nothing is exposed here.
+	if !tc.SpoofNative.StrictRealSpoof {
+		if fbAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort("0.0.0.0", strconv.Itoa(tc.ListenPort))); err == nil {
+			if fbConn, err := net.ListenUDP("udp", fbAddr); err == nil {
+				configureUDPSocketBuffers(fbConn)
+				rt.fallbackUDP = fbConn
+				go rt.readDatagramLoop(fbConn, "DIRECT_FALLBACK")
+			}
 		}
 	}
 
@@ -1199,7 +1290,29 @@ func startSpoofNativeServer(peer ServerPeer, tc TunnelConfig) (net.Listener, net
 	spoofNativeRuntimes[peer.ID] = rt
 	spoofNativeRuntimeMu.Unlock()
 
-	return rt.wgOverlayLn, rt.fallbackUDP, nil
+	// Never hand back a typed-nil *net.UDPConn inside the interface (strict
+	// mode has no fallback socket): callers compare against nil and Close it.
+	var fallback net.PacketConn
+	if rt.fallbackUDP != nil {
+		fallback = rt.fallbackUDP
+	}
+	return rt.wgOverlayLn, fallback, nil
+}
+
+// admitNoiseSession prunes idle envelope sessions and reports whether a new
+// one may be created (bounded table).
+func (rt *spoofNativeRuntime) admitNoiseSession() bool {
+	cutoff := time.Now().Add(-m27NoiseSessionIdle).Unix()
+	count := 0
+	rt.noiseSessions.Range(func(k, v any) bool {
+		if v.(*spoofM27NoiseSession).lastSeen.Load() < cutoff {
+			rt.noiseSessions.Delete(k)
+		} else {
+			count++
+		}
+		return true
+	})
+	return count < m27MaxNoiseSessions
 }
 
 func (rt *spoofNativeRuntime) readDatagramLoop(conn *net.UDPConn, pathTag string) {
@@ -1243,6 +1356,19 @@ func (rt *spoofNativeRuntime) handleIncomingDatagram(conn *net.UDPConn, rAddr *n
 		if subtle.ConstantTimeCompare(raw[45:77], mac.Sum(nil)) != 1 {
 			return
 		}
+		// Freshness + single use: a captured Init cannot be replayed to
+		// reset a live session or to fill the session table.
+		now := time.Now().Unix()
+		initTS := int64(binary.BigEndian.Uint64(raw[37:45]))
+		if d := now - initTS; d < -carrierAuthSkewSec || d > carrierAuthSkewSec {
+			return
+		}
+		if !tunnelAuthNonces.checkAndStore("m27init|"+rt.peerID+"|"+hex.EncodeToString(cliEph), now) {
+			return
+		}
+		if !rt.admitNoiseSession() {
+			return
+		}
 		var srvEph [32]byte
 		_, _ = rand.Read(srvEph[:])
 		c2s, s2c, err := deriveM27NoiseSessionKeys(rt.subKey, sid, cliEph, srvEph[:])
@@ -1256,6 +1382,7 @@ func (rt *spoofNativeRuntime) handleIncomingDatagram(conn *net.UDPConn, rAddr *n
 			replayWin: &m27ReplayWindow{},
 			createdAt: time.Now(),
 		}
+		sess.lastSeen.Store(now)
 		rt.noiseSessions.Store(sid, sess)
 
 		resp := make([]byte, 1+4+32+32)
@@ -1292,7 +1419,11 @@ func (rt *spoofNativeRuntime) handleIncomingDatagram(conn *net.UDPConn, rAddr *n
 		}
 		raw = plain
 		activeNoise = sess
-	} else if mode == "noise" {
+		sess.lastSeen.Store(time.Now().Unix())
+	} else {
+		// Every UDP-pipe mode ("pure", "quic", "noise") requires the AEAD
+		// envelope. Bare HMAC frames had no replay protection (a captured
+		// SYN/data or sync frame could be re-sent later), so they are dropped.
 		return
 	}
 
@@ -1330,7 +1461,10 @@ func (rt *spoofNativeRuntime) handleIncomingDatagram(conn *net.UDPConn, rAddr *n
 		if json.Unmarshal(payload, &pkt) != nil {
 			return
 		}
-		resp := processIncomingSync(rt.peer.ID, extractRemoteHostIP(rAddr), pkt)
+		resp, err := carrierHandleSync(rt.peer, extractRemoteHostIP(rAddr), pkt)
+		if err != nil {
+			return
+		}
 		respBytes, _ := json.Marshal(resp)
 		rep := encodeM27Datagram(rt.subKey, m27FrameTypeSyncRep, streamID, seq, port, respBytes)
 		sendReply(rep)
@@ -1341,7 +1475,7 @@ func (rt *spoofNativeRuntime) handleIncomingDatagram(conn *net.UDPConn, rAddr *n
 			sendReply(fin)
 			return
 		}
-		authorizedPort, err := authorizeWSSTargetPort(rt.tunnel, strconv.Itoa(int(port)))
+		authorizedPort, err := carrierAuthorizeTarget(rt.tunnel, strconv.Itoa(int(port)))
 		if err != nil {
 			fin := encodeM27Datagram(rt.subKey, m27FrameTypeFin, streamID, seq, port, nil)
 			sendReply(fin)
@@ -1396,7 +1530,7 @@ func (rt *spoofNativeRuntime) handleIncomingDatagram(conn *net.UDPConn, rAddr *n
 		if !rt.tunnel.Enabled {
 			return
 		}
-		authorizedPort, err := authorizeWSSTargetPort(rt.tunnel, strconv.Itoa(int(port)))
+		authorizedPort, err := carrierAuthorizeTarget(rt.tunnel, strconv.Itoa(int(port)))
 		if err != nil {
 			return
 		}
@@ -1442,9 +1576,11 @@ func (rt *spoofNativeRuntime) bridgeM27StreamAndTarget(st *spoofM27Stream, targe
 		defer wg.Done()
 		for chunk := range st.rxCh {
 			if _, err := target.Write(chunk); err != nil {
+				_ = target.Close()
 				return
 			}
 		}
+		closeWriteTCP(target) // FIN (or teardown) from the peer: half-close the target
 	}()
 
 	go func() {
@@ -1517,16 +1653,14 @@ func dialM27UDPPipeSocket(peer ServerPeer, tc TunnelConfig, timeout time.Duratio
 		configureUDPSocketBuffers(uConn)
 		_ = uConn.SetDeadline(time.Now().Add(timeout))
 
-		if s.Mode == "noise" {
-			sess, nErr := performM27NoiseClientHandshake(uConn, subKey, timeout)
-			if nErr != nil {
-				_ = uConn.Close()
-				lastErr = nErr
-				continue
-			}
-			return uConn, cand.pathTag, sess, nil
+		// Every UDP-pipe mode ("pure", "quic", "noise") uses the AEAD envelope.
+		sess, nErr := performM27NoiseClientHandshake(uConn, subKey, timeout)
+		if nErr != nil {
+			_ = uConn.Close()
+			lastErr = nErr
+			continue
 		}
-		return uConn, cand.pathTag, nil, nil
+		return uConn, cand.pathTag, sess, nil
 	}
 
 	if lastErr == nil {
@@ -1637,14 +1771,13 @@ type m27WGOverlayHeader struct {
 	PeerID     string `json:"p"`
 	TargetPort int    `json:"tp,omitempty"`
 	TimeHdr    string `json:"th,omitempty"`
-	Nonce      string `json:"n"`
-	MAC        string `json:"mac"`
+	Token      string `json:"tok"` // carrierSignToken: "<ts>.<nonce>.<hmac>" over m27OverlayPurpose
 }
 
-func computeM27WGOverlayMAC(subKey []byte, h m27WGOverlayHeader) string {
-	mac := hmac.New(sha256.New, subKey)
-	_, _ = mac.Write([]byte(fmt.Sprintf("%s|%d|%s|%d|%s", h.Magic, h.Cmd, h.PeerID, h.TargetPort, h.Nonce)))
-	return hex.EncodeToString(mac.Sum(nil))
+// m27OverlayPurpose binds every header field (including the master time
+// header) into the token, so none of them can be altered or replayed.
+func m27OverlayPurpose(h m27WGOverlayHeader) string {
+	return fmt.Sprintf("%s|%d|%s|%d|%s", h.Magic, h.Cmd, h.PeerID, h.TargetPort, h.TimeHdr)
 }
 
 func (rt *spoofNativeRuntime) acceptWGOverlayLoop(ln net.Listener) {
@@ -1678,12 +1811,10 @@ func (rt *spoofNativeRuntime) handleWGOverlayConn(conn net.Conn) {
 	if unmarshalStrictJSON(hBytes, &hdr) != nil || hdr.Magic != m27OverlayMagic {
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(hdr.MAC), []byte(computeM27WGOverlayMAC(rt.subKey, hdr))) != 1 {
+	if subtle.ConstantTimeCompare([]byte(hdr.PeerID), []byte(rt.peer.ID)) != 1 ||
+		carrierVerifyToken(rt.subKey, m27OverlayAuthLabel, m27OverlayPurpose(hdr), hdr.Token) != nil {
 		_, _ = conn.Write([]byte{0x01})
 		return
-	}
-	if hdr.TimeHdr != "" {
-		applyMasterTimeHeader(hdr.TimeHdr)
 	}
 
 	remoteIP := extractRemoteHostIP(conn.RemoteAddr())
@@ -1693,6 +1824,9 @@ func (rt *spoofNativeRuntime) handleWGOverlayConn(conn net.Conn) {
 	} else if rt.tunnel.SpoofNative != nil && rt.tunnel.SpoofNative.StrictRealSpoof {
 		_, _ = conn.Write([]byte{0x05})
 		return
+	}
+	if hdr.TimeHdr != "" {
+		applyMasterTimeHeader(hdr.TimeHdr)
 	}
 
 	switch hdr.Cmd {
@@ -1708,14 +1842,14 @@ func (rt *spoofNativeRuntime) handleWGOverlayConn(conn net.Conn) {
 
 	case m27OverlayCmdSync:
 		_, _ = conn.Write([]byte{0x00})
-		handleWebTransportParitySyncStream(conn, rt.peer.ID, remoteIP)
+		serveM27OverlaySync(conn, rt.peer, remoteIP)
 
 	case m27OverlayCmdTCP:
 		if !rt.tunnel.Enabled {
 			_, _ = conn.Write([]byte{0x02})
 			return
 		}
-		authorizedPort, err := authorizeWSSTargetPort(rt.tunnel, strconv.Itoa(hdr.TargetPort))
+		authorizedPort, err := carrierAuthorizeTarget(rt.tunnel, strconv.Itoa(hdr.TargetPort))
 		if err != nil {
 			_, _ = conn.Write([]byte{0x03})
 			return
@@ -1731,6 +1865,39 @@ func (rt *spoofNativeRuntime) handleWGOverlayConn(conn net.Conn) {
 		_ = conn.SetDeadline(time.Time{})
 		pipeSpoofWGAndTCP(conn, target, rt.tunnel.SpeedLimitMBps)
 	}
+}
+
+// serveM27OverlaySync answers one length-prefixed parity sync exchange on an
+// authenticated overlay stream, accepting it only for the bound peer ID
+// (carrierHandleSync), unlike the shared helper which does not check PeerID.
+func serveM27OverlaySync(rw io.ReadWriter, boundPeer ServerPeer, remoteHost string) {
+	var lenBuf [4]byte
+	if _, err := io.ReadFull(rw, lenBuf[:]); err != nil {
+		return
+	}
+	pktLen := binary.BigEndian.Uint32(lenBuf[:])
+	if pktLen == 0 || pktLen > 256*1024 {
+		return
+	}
+	rawPkt := make([]byte, pktLen)
+	if _, err := io.ReadFull(rw, rawPkt); err != nil {
+		return
+	}
+	var pkt SyncPacket
+	if json.Unmarshal(rawPkt, &pkt) != nil {
+		return
+	}
+	resp, err := carrierHandleSync(boundPeer, remoteHost, pkt)
+	if err != nil {
+		return
+	}
+	respBytes, err := json.Marshal(resp)
+	if err != nil {
+		return
+	}
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(respBytes)))
+	_, _ = rw.Write(lenBuf[:])
+	_, _ = rw.Write(respBytes)
 }
 
 func dialM27WGOverlay(peer ServerPeer, tc TunnelConfig, cmd byte, targetPort int, timeout time.Duration) (net.Conn, string, error) {
@@ -1767,16 +1934,19 @@ func dialM27WGOverlay(peer ServerPeer, tc TunnelConfig, cmd byte, targetPort int
 	enableKeepAlive(conn)
 	_ = conn.SetDeadline(time.Now().Add(timeout + 2*time.Second))
 
-	nonce, _ := randomHex(12)
 	hdr := m27WGOverlayHeader{
 		Magic:      m27OverlayMagic,
 		Cmd:        cmd,
 		PeerID:     peer.ID,
 		TargetPort: targetPort,
 		TimeHdr:    buildMasterTimeHeader(),
-		Nonce:      nonce,
 	}
-	hdr.MAC = computeM27WGOverlayMAC(subKey, hdr)
+	tok, err := carrierSignToken(subKey, m27OverlayAuthLabel, m27OverlayPurpose(hdr))
+	if err != nil {
+		_ = conn.Close()
+		return nil, "", err
+	}
+	hdr.Token = tok
 	rawHdr, _ := json.Marshal(hdr)
 
 	var lenBuf [2]byte
@@ -1911,7 +2081,7 @@ func probeSpoofNative(peer ServerPeer, tc TunnelConfig, _ string) MethodResult {
 				defer fbConn.Close()
 				_ = fbConn.SetDeadline(time.Now().Add(3 * time.Second))
 				var fbSess *spoofM27NoiseSession
-				if s.Mode == "noise" {
+				if s.Mode != "wireguard" { // every UDP-pipe mode uses the AEAD envelope
 					fbSess, err = performM27NoiseClientHandshake(fbConn, subKey, 3*time.Second)
 				}
 				if err == nil {
@@ -2032,7 +2202,7 @@ func pushSpoofNativeParitySync(peer ServerPeer, tc TunnelConfig, latencyMS int64
 				defer fbConn.Close()
 				_ = fbConn.SetDeadline(time.Now().Add(4 * time.Second))
 				var fbSess *spoofM27NoiseSession
-				if s.Mode == "noise" {
+				if s.Mode != "wireguard" { // every UDP-pipe mode uses the AEAD envelope
 					fbSess, err = performM27NoiseClientHandshake(fbConn, subKey, 3*time.Second)
 				}
 				if err == nil && trySyncConn(fbConn, fbSess) {
@@ -2113,7 +2283,7 @@ func sendSyncPacketOverStream(conn net.Conn, peer ServerPeer, tc TunnelConfig, l
 func forwardSpoofNativeTraffic(client net.Conn, peer ServerPeer, tc TunnelConfig, targetPort string) {
 	defer client.Close()
 
-	authorizedPort, err := authorizeWSSTargetPort(tc, targetPort)
+	authorizedPort, err := carrierAuthorizeTarget(tc, targetPort)
 	if err != nil {
 		return
 	}
@@ -2170,7 +2340,7 @@ func forwardSpoofNativeTraffic(client net.Conn, peer ServerPeer, tc TunnelConfig
 			if fbConn, err := net.DialUDP("udp", nil, fbAddr); err == nil {
 				_ = fbConn.SetDeadline(time.Now().Add(4 * time.Second))
 				var fbSess *spoofM27NoiseSession
-				if s.Mode == "noise" {
+				if s.Mode != "wireguard" { // every UDP-pipe mode uses the AEAD envelope
 					fbSess, err = performM27NoiseClientHandshake(fbConn, subKey, 3*time.Second)
 				}
 				if err == nil && openDatagramStream(fbConn, fbSess, streamID) {
@@ -2245,7 +2415,7 @@ func forwardSpoofNativeTraffic(client net.Conn, peer ServerPeer, tc TunnelConfig
 }
 
 func startSpoofNativeUDPEntryForwarder(peer ServerPeer, tc TunnelConfig, targetPort string) net.PacketConn {
-	authorizedPort, err := authorizeWSSTargetPort(tc, targetPort)
+	authorizedPort, err := carrierAuthorizeTarget(tc, targetPort)
 	if err != nil {
 		return nil
 	}
@@ -2316,7 +2486,7 @@ func startSpoofNativeUDPEntryForwarder(peer ServerPeer, tc TunnelConfig, targetP
 							defer fbConn.Close()
 							_ = fbConn.SetDeadline(time.Now().Add(3 * time.Second))
 							var fbSess *spoofM27NoiseSession
-							if s.Mode == "noise" {
+							if s.Mode != "wireguard" { // every UDP-pipe mode uses the AEAD envelope
 								fbSess, err = performM27NoiseClientHandshake(fbConn, subKey, 2*time.Second)
 							}
 							if err == nil && sendM27FrameOverConn(fbConn, fbSess, frame) == nil {
@@ -2369,8 +2539,3 @@ func deriveX25519PubFromPrivHex(privHex string) (string, error) {
 	}
 	return hex.EncodeToString(pubRaw), nil
 }
-
-var (
-	_ = bufio.NewReader
-	_ = tls.VersionTLS13
-)

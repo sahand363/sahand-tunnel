@@ -286,12 +286,16 @@ type TunnelConfig struct {
 	HeartbeatSec   int                `json:"heartbeat_sec,omitempty"`
 	StreamLimit    int                `json:"stream_limit,omitempty"`
 	SpeedLimitMBps string             `json:"speed_limit_mbps"`
-	Hy2UpMbps      int                `json:"hy2_up_mbps,omitempty"`    // method 29: dialer upload Mbps (0 = unshaped)
-	Hy2DownMbps    int                `json:"hy2_down_mbps,omitempty"`  // method 29: dialer download Mbps (0 = unshaped)
-	Hy2Obfs        string             `json:"hy2_obfs,omitempty"`       // method 29: "salamander" (default) | "none"
-	Hy2PortHop     string             `json:"hy2_port_hop,omitempty"`   // method 29: optional hop ports, e.g. "28100-28200"
-	AnyTLSPadding  string             `json:"anytls_padding,omitempty"` // method 30 padding scheme (AnyTLS syntax)
+	Hy2UpMbps      int                `json:"hy2_up_mbps,omitempty"`     // method 29: dialer upload Mbps (0 = unshaped)
+	Hy2DownMbps    int                `json:"hy2_down_mbps,omitempty"`   // method 29: dialer download Mbps (0 = unshaped)
+	Hy2Obfs        string             `json:"hy2_obfs,omitempty"`        // method 29: "salamander" (default) | "none"
+	Hy2PortHop     string             `json:"hy2_port_hop,omitempty"`    // method 29: optional hop ports, e.g. "28100-28200"
+	AnyTLSPadding  string             `json:"anytls_padding,omitempty"`  // method 30 padding scheme (AnyTLS syntax)
+	TrojanFallback string             `json:"trojan_fallback,omitempty"` // method 07: optional fallback web server host:port (empty = built-in nginx-style page)
 	LastDiscovery  MethodResult       `json:"last_discovery"`
+
+	// Method 05 (ShadowTLS v3): real TLS 1.3 handshake server, host:443.
+	ShadowTLSHandshake string `json:"shadowtls_handshake,omitempty"`
 }
 
 type ServerPeer struct {
@@ -423,15 +427,17 @@ var stableMethods = map[int]bool{
 func isExperimentalMethod(id int) bool { return !stableMethods[id] }
 
 // Method names are deliberately honest about what each driver does:
-//   - 05 and 07 are legacy aliases kept for config compatibility (05 behaves
-//     like 04 HTTP CONNECT; 07 is superseded by 17 TLS over TCP).
+//   - 05 is ShadowTLS v3 (shadowtls.go): the TLS handshake is relayed to a
+//     real TLS 1.3 site (shadowtls_handshake), authenticated with HMACs.
+//   - 07 is a Trojan transport (trojan-gfw wire format, TLS 1.3, fallback to
+//     a web page or trojan_fallback); it replaced the old "TLS Stream" driver.
 //   - "(unencrypted)" methods (06, 11, 12, 14, 21) carry payload without their
 //     own encryption and are NOT suitable for cross-border use on their own.
 //   - 16 is a real dnstt-style DNS tunnel (KCP+smux over TXT queries through a
 //     recursive resolver). It is slow, so it is a last resort: excluded from
 //     automatic selection unless the operator enables it (isDNSLastResort).
-//   - 25 runs its own GRE + TLS carrier; FRP binaries can be installed from
-//     the panel but are not started by Sahand.
+//   - 25 runs its own GRE + TLS carrier; no FRP binary is downloaded or run
+//     (the frp_* config fields are kept only for config compatibility).
 //
 // Method IDs 1–27 are stable (config compatibility) and must not be renumbered.
 var methodCatalogue = []MethodCatalogueItem{
@@ -439,9 +445,9 @@ var methodCatalogue = []MethodCatalogueItem{
 	{2, "gRPC", 95, "tcp", true, 28002, []string{"listen_port", "forward_ports", "sni", "cert_pin", "stream_limit", "speed_limit_mbps"}},
 	{3, "HTTP/2", 90, "tcp", true, 28003, []string{"listen_port", "forward_ports", "sni", "heartbeat_sec", "speed_limit_mbps"}},
 	{4, "HTTP CONNECT", 76, "tcp", true, 28004, []string{"listen_port", "forward_ports", "sni", "speed_limit_mbps"}},
-	{5, "HTTPS Proxy (legacy, same as HTTP CONNECT)", 82, "tcp", true, 28005, []string{"listen_port", "forward_ports", "sni", "speed_limit_mbps"}},
+	{5, "ShadowTLS v3", 88, "tcp", true, 28005, []string{"listen_port", "forward_ports", "sni", "shadowtls_handshake", "speed_limit_mbps"}},
 	{6, "TCP Relay (unencrypted)", 45, "tcp", true, 28006, []string{"listen_port", "forward_ports", "speed_limit_mbps"}},
-	{7, "TLS Stream (legacy, use TLS over TCP)", 88, "tcp", true, 28007, []string{"listen_port", "forward_ports", "sni", "cert_pin", "speed_limit_mbps"}},
+	{7, "Trojan (TLS + fallback)", 88, "tcp", true, 28007, []string{"listen_port", "forward_ports", "sni", "cert_pin", "trojan_fallback", "speed_limit_mbps"}},
 	{8, "QUIC", 92, "tcp+udp", true, 28008, []string{"listen_port", "forward_ports", "sni", "cert_pin", "heartbeat_sec", "stream_limit", "speed_limit_mbps"}},
 	{9, "Rathole-style Reverse (Noise NK)", 94, "tcp+udp", true, 28009, []string{"listen_port", "forward_ports", "heartbeat_sec", "speed_limit_mbps"}},
 	{10, "Noise TCP Stealth", 97, "tcp+udp", true, 28010, []string{"listen_port", "forward_ports", "heartbeat_sec", "speed_limit_mbps"}},
@@ -461,7 +467,7 @@ var methodCatalogue = []MethodCatalogueItem{
 	{24, "SAHAND-RAW", 96, "tcp+udp", true, 28024, []string{"listen_port", "forward_ports", "raw_transport", "heartbeat_sec", "stream_limit", "speed_limit_mbps"}},
 	{25, "GRE + TLS Carrier", 91, "tcp+udp", true, 28025, []string{"listen_port", "forward_ports", "gre_frp", "heartbeat_sec", "stream_limit", "speed_limit_mbps"}},
 	{26, "Spoof + WireGuard", 94, "tcp+udp", true, 28026, []string{"listen_port", "forward_ports", "spoof_wg", "heartbeat_sec", "stream_limit", "speed_limit_mbps"}},
-	{27, "Native Spoof Engine", 96, "tcp+udp", true, 28027, []string{"listen_port", "forward_ports", "spoof_native", "heartbeat_sec", "stream_limit", "speed_limit_mbps"}},
+	{27, "Spoof Pipe (external spoof-tunnel core)", 96, "tcp+udp", true, 28027, []string{"listen_port", "forward_ports", "spoof_native", "heartbeat_sec", "stream_limit", "speed_limit_mbps"}},
 	{28, "REALITY", 91, "tcp", true, 28028, []string{"listen_port", "forward_ports", "reality_dest", "reality_sni", "speed_limit_mbps"}},
 	{29, "Hysteria2-style QUIC", 90, "tcp", true, 28029, []string{"listen_port", "forward_ports", "sni", "cert_pin", "hy2_up_mbps", "hy2_down_mbps", "hy2_obfs", "hy2_port_hop", "speed_limit_mbps"}},
 	{30, "AnyTLS-style (padded TLS)", 88, "tcp", true, 28030, []string{"listen_port", "forward_ports", "sni", "cert_pin", "anytls_padding", "speed_limit_mbps"}},
@@ -1000,6 +1006,9 @@ func defaultTunnelsForServer() []TunnelConfig {
 				tc.RealityDest = realityDefaultDest
 			case "reality_sni":
 				tc.RealitySNI = realityDefaultSNI
+			case "shadowtls_handshake":
+				tc.ShadowTLSHandshake = shadowtlsDefaultHandshake
+				tc.SNI = shadowtlsDefaultSNI
 			case "gre_frp":
 				tc.GREFRP = defaultGREFRPConfig(tc.ListenPort, tc.ForwardPorts)
 			case "spoof_wg":
@@ -1069,6 +1078,14 @@ func normalizeTunnels(existing []TunnelConfig) []TunnelConfig {
 			if strings.TrimSpace(cur.RealitySNI) == "" {
 				cur.RealitySNI = def.RealitySNI
 			}
+			if def.ShadowTLSHandshake != "" && strings.TrimSpace(cur.ShadowTLSHandshake) == "" {
+				// First load after 05 became ShadowTLS v3: the old HTTPS-proxy
+				// slot's default SNI does not match the handshake server.
+				if strings.TrimSpace(cur.SNI) == "" || strings.EqualFold(strings.TrimSpace(cur.SNI), shadowtlsLegacySNI) {
+					cur.SNI = def.SNI
+				}
+				cur.ShadowTLSHandshake = def.ShadowTLSHandshake
+			}
 			if def.RawTransport != "" {
 				rt := strings.ToLower(strings.TrimSpace(cur.RawTransport))
 				if rt != "raw_ip" && rt != "udp" && rt != "auto" {
@@ -1097,6 +1114,11 @@ func normalizeTunnels(existing []TunnelConfig) []TunnelConfig {
 			}
 			if def.AnyTLSPadding != "" && strings.TrimSpace(cur.AnyTLSPadding) == "" {
 				cur.AnyTLSPadding = def.AnyTLSPadding
+			}
+			if def.ID == trojanMethodID {
+				cur.TrojanFallback = strings.TrimSpace(cur.TrojanFallback)
+			} else {
+				cur.TrojanFallback = ""
 			}
 			out = append(out, cur)
 		} else {

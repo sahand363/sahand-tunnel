@@ -31,7 +31,7 @@ import (
 func setupWSSTestEnv(t *testing.T) (ServerPeer, TunnelConfig) {
 	t.Helper()
 
-	tmpDir := t.TempDir()
+	tmpDir := testTempDir(t)
 	t.Setenv("SAHAND_CONFIG", filepath.Join(tmpDir, "config.json"))
 
 	cPEM, kPEM, pin, err := generateSelfSignedCert()

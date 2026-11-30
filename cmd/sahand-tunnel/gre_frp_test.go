@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -34,9 +35,9 @@ func setupGREFRPTestEnv(t *testing.T) (ServerPeer, TunnelConfig) {
 // Covers Scenarios 1, 2, 3, 7, 8, 14, and 16:
 // - GRE command & reboot-persistent systemd unit generation on both Master and Agent
 // - /30 subnet host allocation & multi-peer distinct /30 subnet isolation
-// - Official FRP v0.61.1 frps.toml & frpc.toml generation (transports, encryption, compression, tcpMux, PROXY Protocol v2, port ranges)
+// - Forwarding rule expansion (port ranges, tcp+udp)
 // - Port conflict detection & invalid configuration rejection
-func TestGREFRPConfigValidationTOMLAndSystemdPersistence(t *testing.T) {
+func TestGREFRPConfigValidationAndSystemdPersistence(t *testing.T) {
 	peer, tc := setupGREFRPTestEnv(t)
 
 	// Scenario 1 & 2: Verify /30 subnet host calculation and GRE command / systemd unit generation
@@ -58,40 +59,30 @@ func TestGREFRPConfigValidationTOMLAndSystemdPersistence(t *testing.T) {
 		t.Fatalf("generated systemd unit missing expected GRE persistence directives:\n%s", unit)
 	}
 
-	// Scenario 3: Verify FRPS and FRPC v0.61.1 TOML config generation across supported transports
-	for _, tr := range []string{"tcp", "kcp", "quic", "websocket", "wss"} {
-		tc.GREFRP.FRPTransport = tr
-		tc.GREFRP.FRPEncryption = true
-		tc.GREFRP.FRPCompression = true
-		tc.GREFRP.FRPTCPMux = true
-		tc.GREFRP.ForwardingRules = []GREFRPForwardRule{
-			{
-				Name:          "xui-range",
-				Protocol:      "tcp+udp",
-				LocalAddr:     "127.0.0.1",
-				LocalPort:     "45001-45003",
-				RemotePort:    "45001-45003",
-				UseEncryption: true,
-				UseCompress:   true,
-				ProxyProtoV2:  true,
-			},
-		}
-		frpsTOML, err := generateFRPSTOMLConfig("0.0.0.0", tc, "test-secret-token")
-		if err != nil {
-			t.Fatalf("generateFRPSTOMLConfig (%s) failed: %v", tr, err)
-		}
-		if !strings.Contains(frpsTOML, `token = "test-secret-token"`) {
-			t.Fatalf("frps.toml missing token")
-		}
-
-		frpcTOML, err := generateFRPCTOMLConfig(mIP, tc, "test-secret-token")
-		if err != nil {
-			t.Fatalf("generateFRPCTOMLConfig (%s) failed: %v", tr, err)
-		}
-		if !strings.Contains(frpcTOML, `serverAddr = "10.77.25.1"`) ||
-			!strings.Contains(frpcTOML, `protocol = "`+tr+`"`) ||
-			!strings.Contains(frpcTOML, `proxyProtocolVersion = "v2"`) {
-			t.Fatalf("frpc.toml (%s) missing expected directives:\n%s", tr, frpcTOML)
+	// Scenario 3: Forwarding rules (port ranges, tcp+udp dual rules) expand into
+	// the per-port mappings the built-in carrier binds.
+	tc.GREFRP.ForwardingRules = []GREFRPForwardRule{
+		{
+			Name:          "xui-range",
+			Protocol:      "tcp+udp",
+			LocalAddr:     "127.0.0.1",
+			LocalPort:     "45001-45003",
+			RemotePort:    "45001-45003",
+			UseEncryption: true,
+			UseCompress:   true,
+			ProxyProtoV2:  true,
+		},
+	}
+	expanded, err := validateAndExpandGREFRPRules(tc.GREFRP, tc.ListenPort)
+	if err != nil {
+		t.Fatalf("validateAndExpandGREFRPRules failed: %v", err)
+	}
+	if len(expanded) != 6 {
+		t.Fatalf("expected 3 ports x tcp+udp = 6 mappings, got %d", len(expanded))
+	}
+	for _, m := range expanded {
+		if m.LocalPort != m.RemotePort || m.LocalPort < 45001 || m.LocalPort > 45003 || (m.Protocol != "tcp" && m.Protocol != "udp") {
+			t.Fatalf("unexpected expanded mapping %+v", m)
 		}
 	}
 
@@ -388,8 +379,33 @@ func TestGREFRPForwardingFailoverRestorationAndLifecycle(t *testing.T) {
 	if _, err := ExecuteGREFRPServiceAction(peer.ID, "restart"); err != nil {
 		t.Fatalf("ExecuteGREFRPServiceAction restart failed: %v", err)
 	}
+	// FRP is neither downloaded nor configured any more: the old action is gone
+	// and running the carrier wrote no frps/frpc files.
+	if _, err := ExecuteGREFRPServiceAction(peer.ID, "install_frp"); err == nil {
+		t.Fatalf("install_frp must no longer be a valid action")
+	}
+	legacy := legacyFRPConfigPaths(peer.ID)
+	for _, path := range legacy {
+		if _, err := os.Stat(path); err == nil {
+			t.Fatalf("carrier runtime wrote FRP config file %s", path)
+		}
+	}
+	// Leftovers from older versions are removed on uninstall.
+	if err := os.MkdirAll(filepath.Dir(legacy[0]), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range legacy {
+		if err := os.WriteFile(path, []byte("legacy"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if _, err := ExecuteGREFRPServiceAction(peer.ID, "uninstall"); err != nil {
 		t.Fatalf("ExecuteGREFRPServiceAction uninstall failed: %v", err)
+	}
+	for _, path := range legacy {
+		if _, err := os.Stat(path); err == nil {
+			t.Fatalf("uninstall left legacy FRP file %s", path)
+		}
 	}
 }
 

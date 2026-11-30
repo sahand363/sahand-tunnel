@@ -25,6 +25,7 @@ import (
 
 	"golang.org/x/crypto/blake2s"
 	"golang.org/x/crypto/chacha20poly1305"
+	"golang.org/x/crypto/hkdf"
 )
 
 const (
@@ -37,7 +38,9 @@ const (
 	noiseWireTypeHandshakeMsg1 byte = 0x10
 	noiseWireTypeHandshakeMsg2 byte = 0x20
 
-	// Post-handshake transport frame types (authenticated inside 3-byte AAD header)
+	// Post-handshake transport frame types. Since wire v3 the type byte is
+	// carried INSIDE the AEAD plaintext; nothing but a masked length is
+	// visible on the wire.
 	noiseFrameTypeData        byte = 0x01
 	noiseFrameTypeRekeyInit   byte = 0x02
 	noiseFrameTypeRekeyAck    byte = 0x03
@@ -50,15 +53,276 @@ const (
 	noiseAppCmdTCPForward byte = 0x03
 	noiseAppCmdUDPForward byte = 0x04
 
-	// Frame sizing constants (Plaintext, AEAD Tag, Ciphertext, and Header)
-	noiseFrameHeaderLen   = 3
-	noiseMaxPlaintextLen  = 32 * 1024
-	noiseAEADTagLen       = chacha20poly1305.Overhead // 16 bytes
-	noiseMaxCiphertextLen = noiseMaxPlaintextLen + noiseAEADTagLen
-	noiseMaxHandshakeLen  = 2048
+	// Frame sizing constants (wire v3).
+	//   transport record = [maskedLen:2] || AEAD(type:1 | dataLen:2 | data | pad)
+	//   handshake packet = [salt:16] [maskedLen:2] || AEAD(type:1 | bodyLen:2 | body | pad)
+	noiseFrameLenPrefixLen  = 2
+	noiseFrameInnerHdrLen   = 3
+	noiseMaxPlaintextLen    = 32 * 1024
+	noiseMaxFramePad        = 255
+	noiseAEADTagLen         = chacha20poly1305.Overhead // 16 bytes
+	noiseMaxCiphertextLen   = noiseFrameInnerHdrLen + noiseMaxPlaintextLen + noiseMaxFramePad + noiseAEADTagLen
+	noiseMaxHandshakeLen    = 2048
+	noiseHSSaltLen          = 16
+	noiseHSPrefixLen        = noiseHSSaltLen + noiseFrameLenPrefixLen
+	noiseMaxHandshakePad    = 1024
+	noiseMaxHandshakeSealed = noiseFrameInnerHdrLen + noiseMaxHandshakeLen + noiseMaxHandshakePad + noiseAEADTagLen
 
 	noiseHandshakeTimeout = 6 * time.Second
 )
+
+// ============================================================================
+// 0. WIRE v3 OBFUSCATION (no cleartext type byte, masked lengths, padding)
+// ============================================================================
+//
+// Every byte Method 10 puts on the wire is either AEAD ciphertext, a random
+// salt, or a length XOR-masked with a keystream nobody without the per-peer
+// key material can predict. Handshake packets and the leading transport
+// records carry random padding so the session start has no fixed sizes.
+
+var (
+	// Handshake packets (bootstrap req/resp, Noise msg1/msg2) get
+	// [noiseHandshakePadMin, noiseHandshakePadMax] bytes of random padding.
+	noiseHandshakePadMin = 24
+	noiseHandshakePadMax = 480
+	// The first noisePaddedLeadingFrames transport records in each direction
+	// get [0, noiseLeadingFramePadMax] bytes of padding; control records
+	// (rekey / close) are always padded up to noiseControlFramePadMax.
+	noisePaddedLeadingFrames = 8
+	noiseLeadingFramePadMax  = noiseMaxFramePad
+	noiseControlFramePadMax  = 128
+)
+
+func noiseRandomPadLen(minLen, maxLen int) int {
+	if maxLen < minLen {
+		maxLen = minLen
+	}
+	if minLen < 0 {
+		minLen = 0
+	}
+	return minLen + randomIntN(maxLen-minLen+1)
+}
+
+// noiseHandshakeObfsKey derives the per-peer key that hides pre-split
+// handshake packets. Both master and agent can compute it before any
+// Noise state exists (same root as the Noise PSK, distinct label).
+func noiseHandshakeObfsKey(cfg Config, peer ServerPeer) ([]byte, error) {
+	return derivePeerSubKey(cfg, peer, "noise-wire-obfs-v3")
+}
+
+func noiseHandshakePacketKeys(obfsKey, salt []byte, fromInitiator bool) (aeadKey [32]byte, lenMask uint16, err error) {
+	dir := "r2i"
+	if fromInitiator {
+		dir = "i2r"
+	}
+	r := hkdf.New(sha256.New, obfsKey, salt, []byte("sahand-noise-hs-obfs-v3|"+dir))
+	var out [34]byte
+	if _, err = io.ReadFull(r, out[:]); err != nil {
+		return aeadKey, 0, err
+	}
+	copy(aeadKey[:], out[:32])
+	lenMask = binary.BigEndian.Uint16(out[32:34])
+	clear(out[:])
+	return aeadKey, lenMask, nil
+}
+
+// sealNoiseHandshakePacket builds
+//
+//	salt(16) || (len(sealed) XOR mask)(2) || AEAD(type | bodyLen | body | pad)
+//
+// with AAD = salt || maskedLen. Nothing in it is constant or cleartext.
+func sealNoiseHandshakePacket(obfsKey []byte, fromInitiator bool, pktType byte, body []byte, padLen int) ([]byte, error) {
+	if len(obfsKey) == 0 {
+		return nil, errors.New("noise handshake obfuscation key missing")
+	}
+	if len(body) > noiseMaxHandshakeLen {
+		return nil, errors.New("noise handshake body too large")
+	}
+	if padLen < 0 {
+		padLen = 0
+	}
+	if padLen > noiseMaxHandshakePad {
+		padLen = noiseMaxHandshakePad
+	}
+	plain := make([]byte, noiseFrameInnerHdrLen+len(body)+padLen)
+	plain[0] = pktType
+	binary.BigEndian.PutUint16(plain[1:3], uint16(len(body)))
+	copy(plain[noiseFrameInnerHdrLen:], body)
+	if padLen > 0 {
+		if _, err := io.ReadFull(rand.Reader, plain[noiseFrameInnerHdrLen+len(body):]); err != nil {
+			return nil, err
+		}
+	}
+
+	out := make([]byte, noiseHSPrefixLen, noiseHSPrefixLen+len(plain)+noiseAEADTagLen)
+	if _, err := io.ReadFull(rand.Reader, out[:noiseHSSaltLen]); err != nil {
+		return nil, err
+	}
+	aeadKey, lenMask, err := noiseHandshakePacketKeys(obfsKey, out[:noiseHSSaltLen], fromInitiator)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(aeadKey[:])
+	sealedLen := len(plain) + noiseAEADTagLen
+	binary.BigEndian.PutUint16(out[noiseHSSaltLen:noiseHSPrefixLen], uint16(sealedLen)^lenMask)
+
+	aead, err := chacha20poly1305.New(aeadKey[:])
+	if err != nil {
+		return nil, err
+	}
+	var nonce [12]byte
+	aad := append([]byte(nil), out[:noiseHSPrefixLen]...)
+	return aead.Seal(out, nonce[:], plain, aad), nil
+}
+
+// readNoiseHandshakePacket is the inverse of sealNoiseHandshakePacket. Any
+// error means the bytes were not produced by a peer holding the key.
+func readNoiseHandshakePacket(r io.Reader, obfsKey []byte, fromInitiator bool) (byte, []byte, error) {
+	if len(obfsKey) == 0 {
+		return 0, nil, errors.New("noise handshake obfuscation key missing")
+	}
+	var prefix [noiseHSPrefixLen]byte
+	if _, err := io.ReadFull(r, prefix[:]); err != nil {
+		return 0, nil, err
+	}
+	aeadKey, lenMask, err := noiseHandshakePacketKeys(obfsKey, prefix[:noiseHSSaltLen], fromInitiator)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer clear(aeadKey[:])
+	sealedLen := int(binary.BigEndian.Uint16(prefix[noiseHSSaltLen:]) ^ lenMask)
+	if sealedLen < noiseFrameInnerHdrLen+noiseAEADTagLen || sealedLen > noiseMaxHandshakeSealed {
+		return 0, nil, errors.New("invalid noise handshake packet length")
+	}
+	sealed := make([]byte, sealedLen)
+	if _, err := io.ReadFull(r, sealed); err != nil {
+		return 0, nil, err
+	}
+	aead, err := chacha20poly1305.New(aeadKey[:])
+	if err != nil {
+		return 0, nil, err
+	}
+	var nonce [12]byte
+	plain, err := aead.Open(nil, nonce[:], sealed, prefix[:])
+	if err != nil {
+		return 0, nil, errors.New("noise handshake packet authentication failed")
+	}
+	bodyLen := int(binary.BigEndian.Uint16(plain[1:3]))
+	if bodyLen <= 0 || bodyLen > noiseMaxHandshakeLen || noiseFrameInnerHdrLen+bodyLen > len(plain) {
+		return 0, nil, errors.New("invalid noise handshake body length")
+	}
+	return plain[0], plain[noiseFrameInnerHdrLen : noiseFrameInnerHdrLen+bodyLen], nil
+}
+
+func writeNoiseHandshakePacket(w io.Writer, obfsKey []byte, fromInitiator bool, pktType byte, body []byte) error {
+	wire, err := sealNoiseHandshakePacket(obfsKey, fromInitiator, pktType, body,
+		noiseRandomPadLen(noiseHandshakePadMin, noiseHandshakePadMax))
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(wire)
+	return err
+}
+
+// drainNoisePreAuth makes every pre-authentication failure (garbage, wrong
+// key, replayed or truncated packet) look the same to an active prober: the
+// server never answers and never closes early; it swallows input until the
+// handshake deadline already set on conn expires.
+func drainNoisePreAuth(conn net.Conn) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(conn, 1<<20))
+}
+
+// sealNoiseTransportRecord encrypts one post-split record:
+//
+//	(len(ct) XOR mask_n)(2) || AEAD_n(type | dataLen | data | pad), AAD = maskedLen
+//
+// The caller must hold the writer lock for cs's direction.
+func sealNoiseTransportRecord(cs *noiseCipherState, frameType byte, data []byte, padLen int) ([]byte, error) {
+	if len(data) > noiseMaxPlaintextLen {
+		return nil, fmt.Errorf("noise frame plaintext length %d exceeds maximum %d", len(data), noiseMaxPlaintextLen)
+	}
+	if padLen < 0 {
+		padLen = 0
+	}
+	if padLen > noiseMaxFramePad {
+		padLen = noiseMaxFramePad
+	}
+	plain := make([]byte, noiseFrameInnerHdrLen+len(data)+padLen)
+	plain[0] = frameType
+	binary.BigEndian.PutUint16(plain[1:3], uint16(len(data)))
+	copy(plain[noiseFrameInnerHdrLen:], data)
+	if padLen > 0 {
+		if _, err := io.ReadFull(rand.Reader, plain[noiseFrameInnerHdrLen+len(data):]); err != nil {
+			return nil, err
+		}
+	}
+
+	cs.mu.Lock()
+	mask := cs.nextFrameMaskLocked()
+	cs.mu.Unlock()
+
+	var lenHdr [noiseFrameLenPrefixLen]byte
+	binary.BigEndian.PutUint16(lenHdr[:], uint16(len(plain)+noiseAEADTagLen)^mask)
+	ct, err := cs.EncryptWithAd(lenHdr[:], plain)
+	if err != nil {
+		return nil, err
+	}
+	wire := make([]byte, noiseFrameLenPrefixLen+len(ct))
+	copy(wire, lenHdr[:])
+	copy(wire[noiseFrameLenPrefixLen:], ct)
+	return wire, nil
+}
+
+func isValidNoiseFrameType(t byte) bool {
+	switch t {
+	case noiseFrameTypeData, noiseFrameTypeRekeyInit, noiseFrameTypeRekeyAck, noiseFrameTypeRekeyCommit, noiseFrameTypeClose:
+		return true
+	}
+	return false
+}
+
+// readNoiseTransportRecord reads and authenticates one record. The caller
+// must hold the reader lock for cs's direction.
+func readNoiseTransportRecord(r io.Reader, cs *noiseCipherState) (byte, []byte, error) {
+	var lenHdr [noiseFrameLenPrefixLen]byte
+	if _, err := io.ReadFull(r, lenHdr[:]); err != nil {
+		return 0, nil, err
+	}
+	return openNoiseTransportRecordBody(r, cs, lenHdr)
+}
+
+// openNoiseTransportRecordBody finishes a record whose 2-byte masked length
+// prefix has already been read.
+func openNoiseTransportRecordBody(r io.Reader, cs *noiseCipherState, lenHdr [noiseFrameLenPrefixLen]byte) (byte, []byte, error) {
+	cs.mu.Lock()
+	mask := cs.nextFrameMaskLocked()
+	cs.mu.Unlock()
+
+	ctLen := int(binary.BigEndian.Uint16(lenHdr[:]) ^ mask)
+	if ctLen < noiseFrameInnerHdrLen+noiseAEADTagLen || ctLen > noiseMaxCiphertextLen {
+		return 0, nil, fmt.Errorf("noise record length %d out of range", ctLen)
+	}
+	ct := make([]byte, ctLen)
+	if _, err := io.ReadFull(r, ct); err != nil {
+		if errors.Is(err, io.EOF) {
+			return 0, nil, io.ErrUnexpectedEOF
+		}
+		return 0, nil, err
+	}
+	plain, err := cs.DecryptWithAd(lenHdr[:], ct)
+	if err != nil {
+		return 0, nil, err
+	}
+	frameType := plain[0]
+	if !isValidNoiseFrameType(frameType) {
+		return 0, nil, fmt.Errorf("invalid noise transport frame type 0x%02x", frameType)
+	}
+	dataLen := int(binary.BigEndian.Uint16(plain[1:3]))
+	if dataLen > noiseMaxPlaintextLen || noiseFrameInnerHdrLen+dataLen > len(plain) {
+		return 0, nil, fmt.Errorf("noise frame data length %d inconsistent with record", dataLen)
+	}
+	return frameType, plain[noiseFrameInnerHdrLen : noiseFrameInnerHdrLen+dataLen], nil
+}
 
 // ============================================================================
 // 1. NOISE REVISION 34 STATE MACHINE (Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s)
@@ -96,7 +360,7 @@ func (cs *noiseCipherState) nextFrameMaskLocked() uint16 {
 	var seqBuf [8]byte
 	binary.BigEndian.PutUint64(seqBuf[:], cs.n)
 	mac := hmac.New(newUnkeyedBLAKE2s, cs.maskKey[:])
-	_, _ = mac.Write([]byte("sahand-noise-len-mask-v2:"))
+	_, _ = mac.Write([]byte("sahand-noise-len-mask-v3:"))
 	_, _ = mac.Write(seqBuf[:])
 	sum := mac.Sum(nil)
 	return binary.BigEndian.Uint16(sum[0:2])
@@ -504,7 +768,7 @@ func (st *noiseIKpsk2HandshakeState) ReadMessage(message []byte) ([]byte, *noise
 
 func (st *noiseIKpsk2HandshakeState) splitTransportKeys() (*noiseCipherState, *noiseCipherState) {
 	k1, k2 := noiseHKDF2(st.ck[:], nil)
-	maskI2R, maskR2I := noiseHKDF2(st.ck[:], []byte("sahand-noise-len-masks-v2"))
+	maskI2R, maskR2I := noiseHKDF2(st.ck[:], []byte("sahand-noise-len-masks-v3"))
 
 	clear(st.ck[:])
 	clear(st.psk[:])
@@ -701,6 +965,10 @@ func bootstrapFetchAgentStaticKey(peer ServerPeer, tc TunnelConfig, timeout time
 	if err != nil {
 		return nil, err
 	}
+	obfsKey, err := noiseHandshakeObfsKey(cfgSnapshot, peer)
+	if err != nil {
+		return nil, err
+	}
 	mSignPrivBytes, err := decodeHexExact(cfgSnapshot.MasterSigningPrivateKey, ed25519.PrivateKeySize)
 	if err != nil {
 		return nil, err
@@ -739,29 +1007,16 @@ func bootstrapFetchAgentStaticKey(peer ServerPeer, tc TunnelConfig, timeout time
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 
-	var wireHdr [3]byte
-	wireHdr[0] = noiseWireTypeBootstrapReq
-	binary.BigEndian.PutUint16(wireHdr[1:3], uint16(len(rawReq)))
-	if _, err := conn.Write(wireHdr[:]); err != nil {
-		return nil, err
-	}
-	if _, err := conn.Write(rawReq); err != nil {
+	if err := writeNoiseHandshakePacket(conn, obfsKey, true, noiseWireTypeBootstrapReq, rawReq); err != nil {
 		return nil, err
 	}
 
-	if _, err := io.ReadFull(conn, wireHdr[:]); err != nil {
+	respType, respBytes, err := readNoiseHandshakePacket(conn, obfsKey, false)
+	if err != nil {
 		return nil, err
 	}
-	if wireHdr[0] != noiseWireTypeBootstrapResp {
+	if respType != noiseWireTypeBootstrapResp {
 		return nil, errors.New("unexpected bootstrap response wire type")
-	}
-	respLen := int(binary.BigEndian.Uint16(wireHdr[1:3]))
-	if respLen <= 0 || respLen > noiseMaxHandshakeLen {
-		return nil, errors.New("invalid bootstrap response length")
-	}
-	respBytes := make([]byte, respLen)
-	if _, err := io.ReadFull(conn, respBytes); err != nil {
-		return nil, err
 	}
 
 	var respPkt noiseBootstrapResponse
@@ -810,30 +1065,33 @@ func bootstrapFetchAgentStaticKey(peer ServerPeer, tc TunnelConfig, timeout time
 	return agentNoisePub, nil
 }
 
-func handleNoiseBootstrapRequest(conn net.Conn, peer ServerPeer, rawReq []byte) {
+// handleNoiseBootstrapRequest answers an authenticated bootstrap request and
+// reports whether it did; on false the caller treats the connection as a
+// failed pre-auth attempt.
+func handleNoiseBootstrapRequest(conn net.Conn, peer ServerPeer, rawReq []byte, obfsKey []byte) bool {
 	stateMu.RLock()
 	cfgSnapshot := appCfg
 	stateMu.RUnlock()
 
 	var reqPkt noiseBootstrapRequest
 	if err := unmarshalStrictJSON(rawReq, &reqPkt); err != nil {
-		return
+		return false
 	}
 	if subtle.ConstantTimeCompare([]byte(strings.ToLower(reqPkt.PeerID)), []byte(strings.ToLower(peer.ID))) != 1 {
-		return
+		return false
 	}
 	diff := time.Now().Unix() - reqPkt.Timestamp
 	if diff < -300 || diff > 300 {
-		return
+		return false
 	}
 
 	reqSubKey, err := derivePeerSubKey(cfgSnapshot, peer, "noise-bootstrap-req-v2")
 	if err != nil {
-		return
+		return false
 	}
 	respSubKey, err := derivePeerSubKey(cfgSnapshot, peer, "noise-bootstrap-resp-v2")
 	if err != nil {
-		return
+		return false
 	}
 
 	masterSignPubHex := strings.TrimSpace(peer.MasterSigningPublicKey)
@@ -847,15 +1105,15 @@ func handleNoiseBootstrapRequest(conn net.Conn, peer ServerPeer, rawReq []byte) 
 	}
 	masterSignPub, err := decodeHexExact(masterSignPubHex, ed25519.PublicKeySize)
 	if err != nil {
-		return
+		return false
 	}
 	mSigBytes, err := decodeHexExact(reqPkt.MasterSig, ed25519.SignatureSize)
 	if err != nil {
-		return
+		return false
 	}
 	reqHMACBytes, err := decodeHexExact(reqPkt.RequestHMAC, sha256.Size)
 	if err != nil {
-		return
+		return false
 	}
 
 	sigMsg := []byte(fmt.Sprintf("SAHAND-NOISE-BOOTSTRAP-REQ-V2|%s|%s|%s|%d",
@@ -864,10 +1122,10 @@ func handleNoiseBootstrapRequest(conn net.Conn, peer ServerPeer, rawReq []byte) 
 	_, _ = macReq.Write(sigMsg)
 	_, _ = macReq.Write(mSigBytes)
 	if subtle.ConstantTimeCompare(reqHMACBytes, macReq.Sum(nil)) != 1 {
-		return
+		return false
 	}
 	if !ed25519.Verify(ed25519.PublicKey(masterSignPub), sigMsg, mSigBytes) {
-		return
+		return false
 	}
 
 	agentSignPrivHex := cfgSnapshot.AgentSigningPrivateKey
@@ -875,7 +1133,7 @@ func handleNoiseBootstrapRequest(conn net.Conn, peer ServerPeer, rawReq []byte) 
 	agentNoisePubHex := cfgSnapshot.AgentNoiseStaticPublicKey
 	agentSignPriv, err := decodeHexExact(agentSignPrivHex, ed25519.PrivateKeySize)
 	if err != nil || agentNoisePubHex == "" || agentSignPubHex == "" {
-		return
+		return false
 	}
 
 	respTranscript := []byte(fmt.Sprintf("SAHAND-NOISE-BOOTSTRAP-RESP-V2|%s|%s|%s|%s|%s",
@@ -899,18 +1157,15 @@ func handleNoiseBootstrapRequest(conn net.Conn, peer ServerPeer, rawReq []byte) 
 	}
 	rawResp, err := json.Marshal(respPkt)
 	if err != nil {
-		return
+		return false
 	}
 
-	var wireHdr [3]byte
-	wireHdr[0] = noiseWireTypeBootstrapResp
-	binary.BigEndian.PutUint16(wireHdr[1:3], uint16(len(rawResp)))
-	_, _ = conn.Write(wireHdr[:])
-	_, _ = conn.Write(rawResp)
+	_ = writeNoiseHandshakePacket(conn, obfsKey, false, noiseWireTypeBootstrapResp, rawResp)
+	return true
 }
 
 // ============================================================================
-// 3. TRANSPORT STREAM FRAMING, 3-BYTE AAD & REKEY STATE (noiseTransportConn)
+// 3. TRANSPORT STREAM FRAMING (wire v3 masked-length records) & REKEY STATE
 // ============================================================================
 
 type noiseTransportConn struct {
@@ -925,6 +1180,7 @@ type noiseTransportConn struct {
 	csRx            atomic.Pointer[noiseCipherState]
 	csTx            atomic.Pointer[noiseCipherState]
 	txFramesInEpoch uint64
+	txRecordsTotal  uint64
 	autoRekeyEvery  uint64
 	readBuf         bytes.Buffer
 	closed          atomic.Bool
@@ -989,27 +1245,26 @@ func (ntc *noiseTransportConn) writeFrameLocked(frameType byte, plaintext []byte
 	if tx == nil {
 		return net.ErrClosed
 	}
-	tx.mu.Lock()
-	mask := tx.nextFrameMaskLocked()
-	tx.mu.Unlock()
 
-	var hdr [noiseFrameHeaderLen]byte
-	hdr[0] = frameType
-	obfLen := uint16(len(plaintext)) ^ mask
-	binary.BigEndian.PutUint16(hdr[1:3], obfLen)
+	padLen := 0
+	switch {
+	case frameType != noiseFrameTypeData:
+		padLen = noiseRandomPadLen(0, noiseControlFramePadMax)
+	case ntc.txRecordsTotal < uint64(noisePaddedLeadingFrames):
+		padLen = noiseRandomPadLen(0, noiseLeadingFramePadMax)
+	}
+	if room := noiseMaxPlaintextLen + noiseMaxFramePad - len(plaintext); padLen > room {
+		padLen = room
+	}
 
-	ciphertext, err := tx.EncryptWithAd(hdr[:], plaintext)
+	wire, err := sealNoiseTransportRecord(tx, frameType, plaintext, padLen)
 	if err != nil {
 		return err
 	}
-
-	wire := make([]byte, noiseFrameHeaderLen+len(ciphertext))
-	copy(wire[0:noiseFrameHeaderLen], hdr[:])
-	copy(wire[noiseFrameHeaderLen:], ciphertext)
-
 	if _, err := ntc.raw.Write(wire); err != nil {
 		return err
 	}
+	ntc.txRecordsTotal++
 	if frameType == noiseFrameTypeData {
 		ntc.txFramesInEpoch++
 	}
@@ -1032,7 +1287,7 @@ func (ntc *noiseTransportConn) WriteFrame(frameType byte, plaintext []byte) erro
 		ntc.autoRekeyEvery > 0 &&
 		ntc.txFramesInEpoch >= ntc.autoRekeyEvery
 	if shouldAutoRekey {
-		if _, payload, rErr := ntc.beginRekeyInit(); rErr == nil {
+		if _, payload, rErr := ntc.tryBeginRekeyInit(); rErr == nil {
 			_ = ntc.writeFrameLocked(noiseFrameTypeRekeyInit, payload)
 		}
 	}
@@ -1046,44 +1301,15 @@ func (ntc *noiseTransportConn) readFrameLocked() (byte, []byte, error) {
 		return 0, nil, net.ErrClosed
 	}
 
-	var hdr [noiseFrameHeaderLen]byte
-	if _, err := io.ReadFull(ntc.raw, hdr[:]); err != nil {
-		return 0, nil, err
-	}
-
-	frameType := hdr[0]
-	switch frameType {
-	case noiseFrameTypeData, noiseFrameTypeRekeyInit, noiseFrameTypeRekeyAck, noiseFrameTypeRekeyCommit, noiseFrameTypeClose:
-	default:
-		_ = ntc.Close()
-		return 0, nil, fmt.Errorf("invalid noise transport frame type 0x%02x", frameType)
-	}
-
 	rx := ntc.csRx.Load()
 	if rx == nil {
 		return 0, nil, net.ErrClosed
 	}
-	rx.mu.Lock()
-	mask := rx.nextFrameMaskLocked()
-	rx.mu.Unlock()
-
-	plaintextLen := int(binary.BigEndian.Uint16(hdr[1:3]) ^ mask)
-	if plaintextLen < 0 || plaintextLen > noiseMaxPlaintextLen {
-		_ = ntc.Close()
-		return 0, nil, fmt.Errorf("noise frame length %d exceeds maximum %d", plaintextLen, noiseMaxPlaintextLen)
-	}
-
-	ciphertextLen := plaintextLen + noiseAEADTagLen
-	cipherBuf := make([]byte, ciphertextLen)
-	if _, err := io.ReadFull(ntc.raw, cipherBuf); err != nil {
-		_ = ntc.Close()
-		if errors.Is(err, io.EOF) {
-			return 0, nil, io.ErrUnexpectedEOF
-		}
+	var lenHdr [noiseFrameLenPrefixLen]byte
+	if _, err := io.ReadFull(ntc.raw, lenHdr[:]); err != nil {
 		return 0, nil, err
 	}
-
-	plaintext, err := rx.DecryptWithAd(hdr[:], cipherBuf)
+	frameType, plaintext, err := openNoiseTransportRecordBody(ntc.raw, rx, lenHdr)
 	if err != nil {
 		_ = ntc.Close()
 		return 0, nil, err
@@ -1273,6 +1499,11 @@ func dialNoiseStealthSession(
 		return nil, err
 	}
 
+	obfsKey, err := noiseHandshakeObfsKey(cfgSnapshot, peer)
+	if err != nil {
+		return nil, err
+	}
+
 	remoteStaticPub, err := resolveExpectedRemoteStaticPublicKey(cfgSnapshot, peer)
 	if err != nil {
 		return nil, err
@@ -1336,35 +1567,19 @@ func dialNoiseStealthSession(
 	enableKeepAlive(rawConn)
 	_ = rawConn.SetDeadline(time.Now().Add(timeout))
 
-	var wireHdr [3]byte
-	wireHdr[0] = noiseWireTypeHandshakeMsg1
-	binary.BigEndian.PutUint16(wireHdr[1:3], uint16(len(msg1Wire)))
-	if _, err := rawConn.Write(wireHdr[:]); err != nil {
-		_ = rawConn.Close()
-		return nil, err
-	}
-	if _, err := rawConn.Write(msg1Wire); err != nil {
+	if err := writeNoiseHandshakePacket(rawConn, obfsKey, true, noiseWireTypeHandshakeMsg1, msg1Wire); err != nil {
 		_ = rawConn.Close()
 		return nil, err
 	}
 
-	if _, err := io.ReadFull(rawConn, wireHdr[:]); err != nil {
+	msg2Type, msg2Wire, err := readNoiseHandshakePacket(rawConn, obfsKey, false)
+	if err != nil {
 		_ = rawConn.Close()
 		return nil, err
 	}
-	if wireHdr[0] != noiseWireTypeHandshakeMsg2 {
+	if msg2Type != noiseWireTypeHandshakeMsg2 {
 		_ = rawConn.Close()
 		return nil, errors.New("unexpected noise handshake message 2 wire type")
-	}
-	msg2Len := int(binary.BigEndian.Uint16(wireHdr[1:3]))
-	if msg2Len <= 0 || msg2Len > noiseMaxHandshakeLen {
-		_ = rawConn.Close()
-		return nil, errors.New("invalid noise handshake message 2 length")
-	}
-	msg2Wire := make([]byte, msg2Len)
-	if _, err := io.ReadFull(rawConn, msg2Wire); err != nil {
-		_ = rawConn.Close()
-		return nil, err
 	}
 
 	msg2Plain, csI2R, csR2I, err := hs.ReadMessage(msg2Wire)
@@ -1450,27 +1665,10 @@ func handleNoiseStealthServerConn(conn net.Conn, peer ServerPeer, tc TunnelConfi
 
 	_ = conn.SetDeadline(time.Now().Add(noiseHandshakeTimeout))
 
-	var wireHdr [3]byte
-	if _, err := io.ReadFull(conn, wireHdr[:]); err != nil {
-		return
-	}
-	pktType := wireHdr[0]
-	pktLen := int(binary.BigEndian.Uint16(wireHdr[1:3]))
-	if pktLen <= 0 || pktLen > noiseMaxHandshakeLen {
-		return
-	}
-	pktBytes := make([]byte, pktLen)
-	if _, err := io.ReadFull(conn, pktBytes); err != nil {
-		return
-	}
-
-	if pktType == noiseWireTypeBootstrapReq {
-		handleNoiseBootstrapRequest(conn, peer, pktBytes)
-		return
-	}
-	if pktType != noiseWireTypeHandshakeMsg1 {
-		return
-	}
+	// Every failure before Message 2 is sent behaves identically on the wire
+	// (no reply, input drained until the handshake deadline) so an active
+	// prober cannot tell garbage, a wrong key, or a replay apart.
+	reject := func() { drainNoisePreAuth(conn) }
 
 	stateMu.RLock()
 	cfgSnapshot := appCfg
@@ -1482,8 +1680,32 @@ func handleNoiseStealthServerConn(conn net.Conn, peer ServerPeer, tc TunnelConfi
 	}
 	stateMu.RUnlock()
 
+	obfsKey, err := noiseHandshakeObfsKey(cfgSnapshot, peer)
+	if err != nil {
+		reject()
+		return
+	}
+
+	pktType, pktBytes, err := readNoiseHandshakePacket(conn, obfsKey, true)
+	if err != nil {
+		reject()
+		return
+	}
+
+	if pktType == noiseWireTypeBootstrapReq {
+		if !handleNoiseBootstrapRequest(conn, peer, pktBytes, obfsKey) {
+			reject()
+		}
+		return
+	}
+	if pktType != noiseWireTypeHandshakeMsg1 {
+		reject()
+		return
+	}
+
 	localStatic, expectedRemoteStatic, psk, err := loadResponderNoiseKeyMaterial(cfgSnapshot, peer)
 	if err != nil {
+		reject()
 		return
 	}
 
@@ -1495,19 +1717,23 @@ func handleNoiseStealthServerConn(conn net.Conn, peer ServerPeer, tc TunnelConfi
 		PresharedKey:  psk[:],
 	})
 	if err != nil {
+		reject()
 		return
 	}
 
 	msg1Plain, _, _, err := hs.ReadMessage(pktBytes)
 	if err != nil {
+		reject()
 		return
 	}
 
 	var msg1Payload noiseHandshakeMsg1Payload
 	if err := unmarshalStrictJSON(msg1Plain, &msg1Payload); err != nil {
+		reject()
 		return
 	}
 	if subtle.ConstantTimeCompare([]byte(strings.ToLower(msg1Payload.PeerID)), []byte(strings.ToLower(peer.ID))) != 1 {
+		reject()
 		return
 	}
 
@@ -1518,22 +1744,26 @@ func handleNoiseStealthServerConn(conn net.Conn, peer ServerPeer, tc TunnelConfi
 		msg1Payload.TimestampUnix,
 		time.Now(),
 	); err != nil {
+		reject()
 		return
 	}
 
 	peerStaticBytes := hs.PeerStatic()
 	if len(peerStaticBytes) != 32 || subtle.ConstantTimeCompare(peerStaticBytes, localStatic.Public) == 1 {
+		reject()
 		return
 	}
 
 	if len(expectedRemoteStatic) == 32 {
 		if subtle.ConstantTimeCompare(peerStaticBytes, expectedRemoteStatic) != 1 {
+			reject()
 			return
 		}
 	} else {
 		agentSignPub, err1 := decodeHexExact(msg1Payload.SigningPubKey, ed25519.PublicKeySize)
 		agentIdSig, err2 := decodeHexExact(msg1Payload.IdentitySig, ed25519.SignatureSize)
 		if err1 != nil || err2 != nil {
+			reject()
 			return
 		}
 		idTranscript := []byte(fmt.Sprintf("SAHAND-NOISE-ID-V2|%s|%s|%s|%d|%s",
@@ -1543,11 +1773,13 @@ func handleNoiseStealthServerConn(conn net.Conn, peer ServerPeer, tc TunnelConfi
 			msg1Payload.TimestampUnix,
 			msg1Payload.ClientNonce))
 		if !ed25519.Verify(ed25519.PublicKey(agentSignPub), idTranscript, agentIdSig) {
+			reject()
 			return
 		}
 	}
 
 	if !defaultNoisePostAuthPeerLimiter.Allow(peer.ID, time.Now()) {
+		reject()
 		return
 	}
 
@@ -1556,20 +1788,17 @@ func handleNoiseStealthServerConn(conn net.Conn, peer ServerPeer, tc TunnelConfi
 		ClientNonce: msg1Payload.ClientNonce,
 	})
 	if err != nil {
+		reject()
 		return
 	}
 
 	msg2Wire, csI2R, csR2I, err := hs.WriteMessage(msg2PayloadBytes)
 	if err != nil {
+		reject()
 		return
 	}
 
-	wireHdr[0] = noiseWireTypeHandshakeMsg2
-	binary.BigEndian.PutUint16(wireHdr[1:3], uint16(len(msg2Wire)))
-	if _, err := conn.Write(wireHdr[:]); err != nil {
-		return
-	}
-	if _, err := conn.Write(msg2Wire); err != nil {
+	if err := writeNoiseHandshakePacket(conn, obfsKey, false, noiseWireTypeHandshakeMsg2, msg2Wire); err != nil {
 		return
 	}
 
@@ -1605,7 +1834,7 @@ func handleNoiseStealthServerConn(conn net.Conn, peer ServerPeer, tc TunnelConfi
 		markPeerConnectedInbound(peer.ID, remoteIP, tc.ID, tc.ListenPort, 1)
 
 	case noiseAppCmdParitySync:
-		handleWebTransportParitySyncStream(ntc, peer.ID, remoteIP)
+		_ = handleWebTransportParitySyncStream(ntc, peer, remoteIP)
 
 	case noiseAppCmdTCPForward:
 		if !tc.Enabled {

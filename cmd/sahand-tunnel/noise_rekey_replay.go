@@ -332,7 +332,24 @@ func (ntc *noiseTransportConn) Rekey(timeout time.Duration) error {
 func (ntc *noiseTransportConn) beginRekeyInit() (chan error, []byte, error) {
 	ntc.rekeyMu.Lock()
 	defer ntc.rekeyMu.Unlock()
+	return ntc.beginRekeyInitHeld()
+}
 
+// tryBeginRekeyInit is the auto-rekey entry point used from WriteFrame while
+// writeMu is held. The read path takes rekeyMu and then writeMu (to send
+// REKEY_ACK / REKEY_COMMIT), so blocking on rekeyMu here would invert the lock
+// order and deadlock under concurrent bidirectional traffic; if rekeyMu is
+// busy a rekey is already being processed and this attempt is simply skipped
+// (the next data frame retries).
+func (ntc *noiseTransportConn) tryBeginRekeyInit() (chan error, []byte, error) {
+	if !ntc.rekeyMu.TryLock() {
+		return nil, nil, errors.New("noise transport rekey busy")
+	}
+	defer ntc.rekeyMu.Unlock()
+	return ntc.beginRekeyInitHeld()
+}
+
+func (ntc *noiseTransportConn) beginRekeyInitHeld() (chan error, []byte, error) {
 	if ntc.closed.Load() {
 		return nil, nil, net.ErrClosed
 	}

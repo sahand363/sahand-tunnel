@@ -1,11 +1,15 @@
 package main
 
-// Peer authentication for the shared TLS/TCP tunnel listener that serves
-// methods 04–08 (handleIncomingTunnelConn in engine.go;
-// 02 gRPC and 03 HTTP/2 run their own servers, see carrier_common.go).
+// Peer authentication for the per-method tunnel listener started by the
+// generic path of syncServerListeners (handleIncomingTunnelConn in engine.go).
+// Only method 04 (HTTP CONNECT) still uses the HTTP text request there; 06 and
+// the TCP fallback of 08 send the same credential in the binary request of
+// tunnel_binframe.go. 02 gRPC, 03 HTTP/2, 05 ShadowTLS v3 and 07 Trojan run
+// their own servers (see carrier_common.go, shadowtls.go, trojan.go).
 //
-// Every request on that listener (parity sync, discovery probe, traffic) must
-// carry a credential derived from the pairing secret in the st1. token:
+// Every request (parity sync, discovery probe, traffic) must carry a
+// credential derived from the pairing secret in the st1. token; method 04
+// sends it as:
 //
 //	Proxy-Authorization: Basic base64("<peerID>:<unixTS>.<nonceHex>.<hmacHex>")
 //
@@ -15,8 +19,8 @@ package main
 //
 // purpose binds the credential to what it authorises:
 //
-//	sync:<sha256hex(X-Sahand-Sync value)>   parity sync payload
-//	probe:<X-Target-Port value>             discovery probe
+//	sync:<sha256hex(sync payload)>          parity sync payload
+//	probe:<probe port>                      discovery probe
 //	forward:<requested target port>         traffic relay ("" = default port)
 //
 // The timestamp must be within tunnelAuthSkewWindowSec of local time and each

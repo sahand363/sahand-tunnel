@@ -2,7 +2,12 @@ package main
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
 	"io"
 	"net"
 	"os"
@@ -29,8 +34,8 @@ func setupSpoofNativeTestEnv(t *testing.T) (ServerPeer, TunnelConfig, TunnelConf
 	if m26.ID != 26 || m26.Name != "Spoof + WireGuard" {
 		t.Fatalf("Method 26 (Spoof + WireGuard) missing or modified")
 	}
-	if m27.ID != 27 || m27.Name != "Native Spoof Engine" || !m27.Implemented {
-		t.Fatalf("Method 27 (Native Spoof Engine) not properly initialized: %+v", m27)
+	if m27.ID != 27 || m27.Name != "Spoof Pipe (external spoof-tunnel core)" || !m27.Implemented {
+		t.Fatalf("Method 27 (Spoof Pipe) not properly initialized: %+v", m27)
 	}
 	return peer, m26, m27
 }
@@ -98,7 +103,7 @@ func startSimulatedSpoofUDPPipe(t *testing.T) (corePort int, adapterPort int, cl
 }
 
 func TestMethod27IsolationFromMethod26AndBundleExchange(t *testing.T) {
-	tmpDir := t.TempDir()
+	tmpDir := testTempDir(t)
 	origM26Dir := spoofDir
 	origM27Dir := spoofM27Dir
 	origWG26Dir := wgConfDir
@@ -330,5 +335,386 @@ func TestMethod27PureAndNoiseAdaptersStrictVerificationAndForwarding(t *testing.
 			_ = uConn.Close()
 		}
 		stopSpoofNativePeerResources(peer.ID)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Security regression tests (loopback only; none of these send spoofed packets)
+// ---------------------------------------------------------------------------
+
+func TestMethod27InputValidationBlocksInjection(t *testing.T) {
+	tmpDir := testTempDir(t)
+	origM27Dir, origWG27Dir := spoofM27Dir, wgM27ConfDir
+	spoofM27Dir = filepath.Join(tmpDir, "spoof-m27")
+	wgM27ConfDir = filepath.Join(tmpDir, "wg")
+	defer func() { spoofM27Dir, wgM27ConfDir = origM27Dir, origWG27Dir }()
+
+	for _, bad := range []string{"", "../../etc/cron.d/x", "a/b", "-wg", "..", "wg0\nPostUp", "abcdefghijklmnop", "wg 0"} {
+		if spoofM27IfaceOK(bad) {
+			t.Fatalf("interface name %q must be rejected", bad)
+		}
+	}
+	for _, good := range []string{"wg-spoof27", "wg0", "wg_a.b+c=d"} {
+		if !spoofM27IfaceOK(good) {
+			t.Fatalf("interface name %q must be accepted", good)
+		}
+	}
+
+	cfg := defaultSpoofNativeConfig()
+	cfg.WGInterface = "../../etc/cron.d/evil"
+	applySpoofNativeRoleDefaults(cfg)
+	if cfg.WGInterface != spoofM27Iface {
+		t.Fatalf("bad interface name not reset, got %q", cfg.WGInterface)
+	}
+
+	// Build a valid bundle, then tamper with it.
+	local := defaultSpoofNativeConfig()
+	local.Role = "local"
+	local.Mode = "pure"
+	local.LocalPublicIP = "203.0.113.10"
+	local.PeerPublicIP = "198.51.100.20"
+	local.SpoofIPs = []string{"8.8.8.8"}
+	bStr, err := makeSpoofNativeBundle(local, "")
+	if err != nil {
+		t.Fatalf("makeSpoofNativeBundle: %v", err)
+	}
+	tamper := func(field string, val any) string {
+		raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(bStr, "m27spf1_"))
+		if err != nil {
+			t.Fatalf("decode bundle: %v", err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("unmarshal bundle: %v", err)
+		}
+		m[field] = val
+		out, _ := json.Marshal(m)
+		return "m27spf1_" + base64.RawURLEncoding.EncodeToString(out)
+	}
+	if _, err := importSpoofNativeBundle(tamper("wg_if", "../../etc/cron.d/x"), nil); err == nil {
+		t.Fatalf("bundle with path-traversal interface name must be rejected")
+	}
+	// A pure-mode bundle used to accept any iran_wg_pub; a newline there would
+	// later become a root PostUp line in wg-quick once the mode is switched.
+	if _, err := importSpoofNativeBundle(tamper("iran_wg_pub", local.WGPubKey+"\nPostUp=touch/tmp/pwn"), nil); err == nil {
+		t.Fatalf("bundle with multi-line WireGuard key must be rejected")
+	}
+	if _, err := importSpoofNativeBundle(bStr, nil); err != nil {
+		t.Fatalf("untampered bundle must import: %v", err)
+	}
+
+	wg := defaultSpoofNativeConfig()
+	wg.Role = "local"
+	wg.Mode = "wireguard"
+	wg.PeerPublicIP = "198.51.100.20"
+	wg.SpoofIPs = []string{"8.8.8.8"}
+	_ = ensureSpoofNativeKeys(wg)
+	wg.WGPeerPub = wg.WGPeerPub + "\nPostUp = id"
+	if err := validateSpoofNativeReady(wg); err == nil {
+		t.Fatalf("validateSpoofNativeReady must reject a malformed WireGuard key")
+	}
+	if err := writeSpoofNativeConfigs(wg); err == nil {
+		t.Fatalf("writeSpoofNativeConfigs must refuse a malformed WireGuard key")
+	}
+	if _, err := os.Stat(spoofM27WGConfPath(wg.WGInterface)); err == nil {
+		t.Fatalf("no WireGuard config may be written for a malformed key")
+	}
+}
+
+func TestMethod27FailsClosedWithoutVerifiedBinary(t *testing.T) {
+	if _, binOK, shaOK := findSpoofBinaryPath(); binOK && shaOK {
+		t.Skip("a hash-verified spoof binary is installed on this host")
+	}
+	tmpDir := testTempDir(t)
+	origM27Dir, origWG27Dir := spoofM27Dir, wgM27ConfDir
+	spoofM27Dir = filepath.Join(tmpDir, "spoof-m27")
+	wgM27ConfDir = filepath.Join(tmpDir, "wg")
+	defer func() { spoofM27Dir, wgM27ConfDir = origM27Dir, origWG27Dir }()
+
+	for _, strict := range []bool{true, false} {
+		cfg := defaultSpoofNativeConfig()
+		cfg.Role = "local"
+		cfg.StrictRealSpoof = strict
+		cfg.PeerPublicIP = "198.51.100.20"
+		cfg.SpoofIPs = []string{"8.8.8.8"}
+		cfg.ServiceEnabled = true
+		msg, err := applyLinuxSpoofNativeServices(cfg)
+		if err == nil {
+			t.Fatalf("strict=%v: must fail without a verified spoof binary, got %q", strict, msg)
+		}
+		if !strings.Contains(err.Error(), "spoof") || cfg.ServiceEnabled {
+			t.Fatalf("strict=%v: unclear error or service left enabled: %v", strict, err)
+		}
+	}
+	h := querySpoofNativeRuntimeHealth("no-such-peer", defaultSpoofNativeConfig())
+	if h.RealSpoofActive || !strings.Contains(h.StatusBadge, "UNAVAILABLE") {
+		t.Fatalf("health must report the binary as unavailable, got %q", h.StatusBadge)
+	}
+}
+
+func m27TestSeal(sess *spoofM27NoiseSession, frame []byte) []byte {
+	seq := sess.sendNonce.Add(1)
+	var nonce [12]byte
+	binary.BigEndian.PutUint32(nonce[0:4], sess.sessionID)
+	binary.BigEndian.PutUint64(nonce[4:12], seq)
+	hdr := make([]byte, 13)
+	hdr[0] = m27NoisePacket
+	binary.BigEndian.PutUint32(hdr[1:5], sess.sessionID)
+	binary.BigEndian.PutUint64(hdr[5:13], seq)
+	return append(hdr, sess.sendAEAD.Seal(nil, nonce[:], frame, hdr)...)
+}
+
+func m27TestInit(subKey []byte, ts int64) []byte {
+	initPkt := make([]byte, 1+4+32+8+32)
+	initPkt[0] = m27NoiseInit
+	binary.BigEndian.PutUint32(initPkt[1:5], 0x01020304)
+	_, _ = rand.Read(initPkt[5:37])
+	binary.BigEndian.PutUint64(initPkt[37:45], uint64(ts))
+	mac := hmac.New(sha256.New, subKey)
+	_, _ = mac.Write(initPkt[0:45])
+	copy(initPkt[45:77], mac.Sum(nil))
+	return initPkt
+}
+
+func m27TestGotReply(t *testing.T, c *net.UDPConn, pkt []byte) bool {
+	t.Helper()
+	if _, err := c.Write(pkt); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	buf := make([]byte, 4096)
+	n, err := c.Read(buf)
+	return err == nil && n > 0
+}
+
+func TestMethod27UDPEnvelopeRejectsBareFramesAndReplays(t *testing.T) {
+	peer, _, m27 := setupSpoofNativeTestEnv(t)
+	m27.ListenPort = allocateFreeUDPPort(t)
+	m27.Enabled = true
+	m27.SpoofNative = defaultSpoofNativeConfig()
+	m27.SpoofNative.Mode = "pure"
+	m27.SpoofNative.StrictRealSpoof = true
+	m27.SpoofNative.SpoofIPs = []string{"8.8.8.8"}
+	m27.SpoofNative.AdapterPort = allocateFreeUDPPort(t)
+	tLn, uConn, err := startSpoofNativeServer(peer, m27)
+	if err != nil {
+		t.Fatalf("startSpoofNativeServer: %v", err)
+	}
+	defer stopSpoofNativePeerResources(peer.ID)
+	if tLn != nil || uConn != nil {
+		t.Fatalf("strict pure mode must not expose a public fallback socket")
+	}
+
+	stateMu.RLock()
+	cfg := appCfg
+	stateMu.RUnlock()
+	subKey, err := derivePeerSubKey(cfg, peer, "sahand-method27-native-v1")
+	if err != nil {
+		t.Fatalf("derivePeerSubKey: %v", err)
+	}
+	pipeAddr, _ := net.ResolveUDPAddr("udp", net.JoinHostPort("127.0.0.1", strconv.Itoa(m27.SpoofNative.AdapterPort)))
+	c, err := net.DialUDP("udp", nil, pipeAddr)
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	defer c.Close()
+
+	// 1. Bare HMAC frames (the old "pure" wire format) are not answered.
+	if m27TestGotReply(t, c, encodeM27Datagram(subKey, m27FrameTypePing, 1, 1, 1, []byte("x"))) {
+		t.Fatalf("bare (non-AEAD) frame must be dropped")
+	}
+	// 2. A fresh Init is answered once; the identical Init replayed is not.
+	init := m27TestInit(subKey, time.Now().Unix())
+	if !m27TestGotReply(t, c, init) {
+		t.Fatalf("fresh Init must be answered")
+	}
+	if m27TestGotReply(t, c, init) {
+		t.Fatalf("replayed Init must be dropped")
+	}
+	// 3. A stale Init (outside the clock-skew window) is not answered.
+	if m27TestGotReply(t, c, m27TestInit(subKey, time.Now().Unix()-3*carrierAuthSkewSec)) {
+		t.Fatalf("stale Init must be dropped")
+	}
+	// 4. A real session works, and a replayed sealed packet is dropped.
+	sess, err := performM27NoiseClientHandshake(c, subKey, 2*time.Second)
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	ping := m27TestSeal(sess, encodeM27Datagram(subKey, m27FrameTypePing, 1, 1, 1, []byte("challenge")))
+	if !m27TestGotReply(t, c, ping) {
+		t.Fatalf("sealed ping must be answered")
+	}
+	if m27TestGotReply(t, c, ping) {
+		t.Fatalf("replayed sealed packet must be dropped")
+	}
+	// 5. A SYN for a port outside ForwardPorts gets FIN, never SYN-ACK.
+	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+	if err := sendM27FrameOverConn(c, sess, encodeM27Datagram(subKey, m27FrameTypeSyn, 77, 0, 1, nil)); err != nil {
+		t.Fatalf("send SYN: %v", err)
+	}
+	pType, _, _, _, _, err := readM27FrameFromConn(c, sess, subKey)
+	if err != nil || pType != m27FrameTypeFin {
+		t.Fatalf("SYN to an unauthorized port must be refused with FIN, got type=%d err=%v", pType, err)
+	}
+	// 6. Parity sync carrying a forged peer ID gets no reply.
+	forged, _ := json.Marshal(SyncPacket{Type: "parity_sync", SenderID: "x", PeerID: "someone-else"})
+	if m27TestGotReply(t, c, m27TestSeal(sess, encodeM27Datagram(subKey, m27FrameTypeSyncReq, 2, 1, 1, forged))) {
+		t.Fatalf("sync with a forged peer ID must be dropped")
+	}
+}
+
+func m27TestOverlay(t *testing.T, addr string, hdr m27WGOverlayHeader) (net.Conn, byte) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial overlay: %v", err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	raw, _ := json.Marshal(hdr)
+	var l [2]byte
+	binary.BigEndian.PutUint16(l[:], uint16(len(raw)))
+	_, _ = conn.Write(l[:])
+	_, _ = conn.Write(raw)
+	var st [1]byte
+	if _, err := io.ReadFull(conn, st[:]); err != nil {
+		return conn, 0xFF
+	}
+	return conn, st[0]
+}
+
+func TestMethod27WireGuardOverlayAuth(t *testing.T) {
+	peer, _, m27 := setupSpoofNativeTestEnv(t)
+	tcpTargetPort, closeTCP := startLocalTCPEchoTarget(t)
+	defer closeTCP()
+	m27.ListenPort = allocateFreeTCPPort(t)
+	m27.Enabled = true
+	m27.ForwardPorts = strconv.Itoa(tcpTargetPort)
+	m27.SpoofNative = defaultSpoofNativeConfig()
+	m27.SpoofNative.Mode = "wireguard"
+	m27.SpoofNative.StrictRealSpoof = true
+	m27.SpoofNative.SpoofIPs = []string{"8.8.8.8"}
+	m27.SpoofNative.WGPeerIP = "127.0.0.1" // loopback stands in for the overlay peer address
+	if _, _, err := startSpoofNativeServer(peer, m27); err != nil {
+		t.Fatalf("startSpoofNativeServer: %v", err)
+	}
+	defer stopSpoofNativePeerResources(peer.ID)
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(m27.ListenPort))
+
+	stateMu.RLock()
+	cfg := appCfg
+	stateMu.RUnlock()
+	subKey, _ := derivePeerSubKey(cfg, peer, "sahand-method27-native-v1")
+	sign := func(h m27WGOverlayHeader) m27WGOverlayHeader {
+		tok, err := carrierSignToken(subKey, m27OverlayAuthLabel, m27OverlayPurpose(h))
+		if err != nil {
+			t.Fatalf("sign: %v", err)
+		}
+		h.Token = tok
+		return h
+	}
+	base := m27WGOverlayHeader{Magic: m27OverlayMagic, Cmd: m27OverlayCmdProbe, PeerID: peer.ID, TargetPort: m27.ListenPort}
+
+	good := sign(base)
+	conn, st := m27TestOverlay(t, addr, good)
+	if st != 0x00 {
+		t.Fatalf("valid probe header rejected (code %d)", st)
+	}
+	challenge := []byte("0123456789abcdef")
+	_, _ = conn.Write(challenge)
+	echo := make([]byte, 16)
+	if _, err := io.ReadFull(conn, echo); err != nil || !bytes.Equal(echo, challenge) {
+		t.Fatalf("probe echo failed: %v", err)
+	}
+	_ = conn.Close()
+
+	if conn, st := m27TestOverlay(t, addr, good); st != 0x01 {
+		_ = conn.Close()
+		t.Fatalf("replayed overlay header must be rejected, got code %d", st)
+	} else {
+		_ = conn.Close()
+	}
+	tampered := sign(base)
+	tampered.TimeHdr = "1|0|UTC" // the time header is covered by the token now
+	if conn, st := m27TestOverlay(t, addr, tampered); st != 0x01 {
+		_ = conn.Close()
+		t.Fatalf("header with altered time header must be rejected, got code %d", st)
+	} else {
+		_ = conn.Close()
+	}
+	otherPeer := base
+	otherPeer.PeerID = "not-the-bound-peer"
+	if conn, st := m27TestOverlay(t, addr, sign(otherPeer)); st != 0x01 {
+		_ = conn.Close()
+		t.Fatalf("header for another peer ID must be rejected, got code %d", st)
+	} else {
+		_ = conn.Close()
+	}
+
+	tcpBad := base
+	tcpBad.Cmd = m27OverlayCmdTCP
+	tcpBad.TargetPort = 1
+	if conn, st := m27TestOverlay(t, addr, sign(tcpBad)); st != 0x03 {
+		_ = conn.Close()
+		t.Fatalf("TCP to a port outside ForwardPorts must be refused (0x03), got %d", st)
+	} else {
+		_ = conn.Close()
+	}
+	tcpOK := base
+	tcpOK.Cmd = m27OverlayCmdTCP
+	tcpOK.TargetPort = tcpTargetPort
+	conn, st = m27TestOverlay(t, addr, sign(tcpOK))
+	if st != 0x00 {
+		t.Fatalf("TCP to an allowed port refused (code %d)", st)
+	}
+	_, _ = conn.Write([]byte("hello"))
+	got := make([]byte, 5)
+	if _, err := io.ReadFull(conn, got); err != nil || string(got) != "hello" {
+		t.Fatalf("overlay TCP echo failed: %v", err)
+	}
+	_ = conn.Close()
+
+	syncHdr := base
+	syncHdr.Cmd = m27OverlayCmdSync
+	conn, st = m27TestOverlay(t, addr, sign(syncHdr))
+	if st != 0x00 {
+		t.Fatalf("sync header rejected (code %d)", st)
+	}
+	forged, _ := json.Marshal(SyncPacket{Type: "parity_sync", SenderID: "x", PeerID: "someone-else"})
+	var l [4]byte
+	binary.BigEndian.PutUint32(l[:], uint32(len(forged)))
+	_, _ = conn.Write(l[:])
+	_, _ = conn.Write(forged)
+	if _, err := io.ReadFull(conn, l[:]); err == nil {
+		t.Fatalf("sync with a forged peer ID must get no response")
+	}
+	_ = conn.Close()
+}
+
+func TestMethod27StreamBuffersAreBounded(t *testing.T) {
+	rb := newM27StreamReorderBuffer()
+	for seq := uint32(2); seq < 5000; seq++ {
+		rb.InsertAndDrain(seq, []byte{1})
+	}
+	if len(rb.pending) > m27MaxPendingChunks {
+		t.Fatalf("reorder buffer grew to %d entries (cap %d)", len(rb.pending), m27MaxPendingChunks)
+	}
+	if out := rb.InsertAndDrain(1, []byte{1}); len(out) == 0 {
+		t.Fatalf("the in-order chunk must still be delivered")
+	}
+
+	st := &spoofM27Stream{id: 1, rxCh: make(chan []byte, 1), reorder: newM27StreamReorderBuffer()}
+	done := make(chan struct{})
+	go func() {
+		st.deliverInOrder(1, []byte("a"))
+		st.deliverInOrder(2, []byte("b")) // channel full: must not block
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("deliverInOrder blocked on a full stream channel")
+	}
+	if !st.closed.Load() {
+		t.Fatalf("an overflowing stream must be closed")
 	}
 }

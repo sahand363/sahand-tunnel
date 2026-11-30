@@ -31,7 +31,7 @@ func setupSpoofWGTestEnv(t *testing.T) (ServerPeer, TunnelConfig) {
 }
 
 func TestSpoofWGKeygenBundleAndConfigGeneration(t *testing.T) {
-	tmpDir := t.TempDir()
+	tmpDir := testTempDir(t)
 	origSpoofDir := spoofDir
 	origWGDir := wgConfDir
 	spoofDir = filepath.Join(tmpDir, "spoof")

@@ -297,35 +297,42 @@ func carrierHandleSync(boundPeer ServerPeer, remoteHost string, pkt SyncPacket) 
 }
 
 // handleWebTransportParitySyncStream serves one length-prefixed parity sync
-// exchange ([u32 len][JSON SyncPacket] -> [u32 len][JSON SyncResponse]) on an
-// already-authenticated stream. Despite the historical name it is not
-// WebTransport-specific (method 19 no longer uses it): the multiplex, raw,
-// GRE/FRP, spoof and Noise carriers call it with the peer ID their own
-// handshake authenticated.
-func handleWebTransportParitySyncStream(rw io.ReadWriter, effectivePeerID, remoteHost string) {
+// exchange ([u32 len][JSON SyncPacket] -> [u32 len][JSON SyncResponse]) on a
+// stream that the carrier's own handshake has already authenticated as
+// boundPeer (methods 10, 24, 25 and 26; despite the historical name it is not
+// WebTransport-specific). Like carrierHandleSync, the payload must name the
+// authenticated peer: a SyncPacket whose PeerID differs from boundPeer.ID (or
+// with no SenderID) is refused, nothing is applied and no response is written.
+func handleWebTransportParitySyncStream(rw io.ReadWriter, boundPeer ServerPeer, remoteHost string) error {
 	var lenBuf [4]byte
 	if _, err := io.ReadFull(rw, lenBuf[:]); err != nil {
-		return
+		return err
 	}
 	pktLen := binary.BigEndian.Uint32(lenBuf[:])
 	if pktLen == 0 || pktLen > 256*1024 {
-		return
+		return errors.New("parity sync: bad length")
 	}
 	rawPkt := make([]byte, pktLen)
 	if _, err := io.ReadFull(rw, rawPkt); err != nil {
-		return
+		return err
 	}
 	var pkt SyncPacket
-	if json.Unmarshal(rawPkt, &pkt) != nil {
-		return
+	if err := json.Unmarshal(rawPkt, &pkt); err != nil {
+		return err
 	}
 
-	resp := processIncomingSync(effectivePeerID, remoteHost, pkt)
+	resp, err := carrierHandleSync(boundPeer, remoteHost, pkt)
+	if err != nil {
+		return err
+	}
 	respBytes, err := json.Marshal(resp)
 	if err != nil {
-		return
+		return err
 	}
 	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(respBytes)))
-	_, _ = rw.Write(lenBuf[:])
-	_, _ = rw.Write(respBytes)
+	if _, err := rw.Write(lenBuf[:]); err != nil {
+		return err
+	}
+	_, err = rw.Write(respBytes)
+	return err
 }

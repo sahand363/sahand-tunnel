@@ -252,7 +252,7 @@ func syncServerListeners(peer ServerPeer) {
 			continue
 		}
 
-		// Method 27 (Native Spoof Engine): Independent Native Spoof Pipe + Selectable Adapter (Pure, WireGuard, QUIC, Noise)
+		// Method 27 (Spoof Pipe): drives the external spoof-tunnel core; adapters WireGuard or the AEAD UDP envelope ("pure"/"quic"/"noise")
 		if tc.ID == 27 {
 			tLn, uConn, err := startSpoofNativeServer(peer, tc)
 			if err == nil {
@@ -375,7 +375,7 @@ func syncServerListeners(peer ServerPeer) {
 			continue
 		}
 
-		// Method 22 (WebSocket Multiplex): Genuine RFC 6455 Binary WebSocket Stream Multiplexer
+		// Method 22 (WebSocket Multiplex): RFC 6455 WebSocket over TLS carrying an smux v2 session (mux_smux.go)
 		if tc.ID == 22 {
 			if ln, err := startWSMultiplexServerListener(peer, tc); err == nil {
 				bound = append(bound, ln)
@@ -394,7 +394,7 @@ func syncServerListeners(peer ServerPeer) {
 			continue
 		}
 
-		// Method 21 (TCP Multiplex): Genuine Yamux-style Binary Stream Multiplexer
+		// Method 21 (TCP Multiplex): HMAC-authenticated raw TCP carrying an smux v2 session (mux_smux.go)
 		if tc.ID == 21 {
 			if ln, err := startTCPMultiplexServerListener(peer, tc); err == nil {
 				bound = append(bound, ln)
@@ -694,6 +694,24 @@ func syncServerListeners(peer ServerPeer) {
 			continue
 		}
 
+		// Method 05 (ShadowTLS v3, experimental): own server on its own port;
+		// unauthenticated connections are relayed to shadowtls_handshake.
+		if tc.ID == 5 {
+			if ln, err := startShadowTLSServerListener(peer, tc); err == nil {
+				bound = append(bound, ln)
+			}
+			if tc.Enabled && peer.IP != "" && bindEntries {
+				for _, fp := range parsePortList(tc.ForwardPorts) {
+					targetPort := fp
+					if entryLn, err := net.Listen("tcp", "0.0.0.0:"+targetPort); err == nil {
+						bound = append(bound, entryLn)
+						go acceptTrafficEntryLoop(entryLn, peer, tc, targetPort)
+					}
+				}
+			}
+			continue
+		}
+
 		// Method 28 (REALITY, experimental): xtls/reality server on its own port;
 		// unauthenticated connections are forwarded to reality_dest.
 		if tc.ID == 28 {
@@ -745,6 +763,12 @@ func syncServerListeners(peer ServerPeer) {
 			continue
 		}
 
+		// Method 07 (Trojan, experimental): own listener + entry ports, see trojan.go.
+		if tc.ID == 7 {
+			bound = append(bound, startTrojanPeerListeners(peer, tc, bindEntries)...)
+			continue
+		}
+
 		if tc.ID == 8 {
 			_ = registerQUICPeerListener(peer, tc)
 		}
@@ -756,9 +780,7 @@ func syncServerListeners(peer ServerPeer) {
 			ln, err = net.Listen("tcp", listenAddr)
 		} else {
 			nextProtos := []string{"http/1.1"}
-			if tc.ID == 7 {
-				nextProtos = []string{"h2", "http/1.1"}
-			} else if tc.ID == 8 {
+			if tc.ID == 8 {
 				nextProtos = quicTCPFallbackALPN
 			}
 			tlsCfg := &tls.Config{
@@ -813,6 +835,12 @@ func handleIncomingTunnelConn(conn net.Conn, peerID string, tc TunnelConfig) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 
+	// Method 06 and the TCP fallback of 08 use binary framing (tunnel_binframe.go).
+	if tc.ID == 6 || tc.ID == 8 {
+		handleBinaryTunnelConn(conn, peerID, tc)
+		return
+	}
+
 	remoteHost, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
 
 	br := bufio.NewReader(conn)
@@ -832,19 +860,15 @@ func handleIncomingTunnelConn(conn net.Conn, peerID string, tc TunnelConfig) {
 		return
 	}
 
-	var targetPort, syncPayloadB64, tunnelMode, timeHeader, authHeader string
+	var targetPort, syncPayloadB64, timeHeader, authHeader string
 	for {
 		line, err := br.ReadString('\n')
 		if err != nil || line == "\r\n" || line == "\n" {
 			break
 		}
 		low := strings.ToLower(line)
-		if strings.HasPrefix(low, "x-target-port:") {
-			targetPort = strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
-		} else if strings.HasPrefix(low, "x-sahand-sync:") {
+		if strings.HasPrefix(low, "x-sahand-sync:") {
 			syncPayloadB64 = strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
-		} else if strings.HasPrefix(low, "x-tunnel-mode:") {
-			tunnelMode = strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
 		} else if strings.HasPrefix(low, "x-sahand-time:") {
 			timeHeader = strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
 		} else if strings.HasPrefix(low, "proxy-authorization:") {
@@ -852,7 +876,10 @@ func handleIncomingTunnelConn(conn net.Conn, peerID string, tc TunnelConfig) {
 		}
 	}
 
-	if (parts[0] == "CONNECT" || parts[0] == "RELAY" || parts[0] == "STREAM" || parts[0] == "QUIC") && targetPort == "" {
+	// Method 04 carries the target in the CONNECT request line
+	// ("CONNECT probe:<n>" or "CONNECT 127.0.0.1:<port>"); parity sync is a
+	// GET with X-Sahand-Sync. Nothing else is accepted on this listener.
+	if parts[0] == "CONNECT" {
 		if strings.HasPrefix(parts[1], "probe:") {
 			targetPort = parts[1]
 		} else if idx := strings.LastIndex(parts[1], ":"); idx >= 0 {
@@ -903,21 +930,17 @@ func handleIncomingTunnelConn(conn net.Conn, peerID string, tc TunnelConfig) {
 		return
 	}
 
-	// Engine 1: Discovery Probe (Methods 04–08)
+	// Only method 04 (HTTP CONNECT) uses this text path; anything that is not
+	// a CONNECT gets the same rejection as a failed credential.
+	if parts[0] != "CONNECT" || tc.ID != 4 {
+		rejectTunnelRequest(conn)
+		return
+	}
+
+	// Engine 1: Discovery Probe (Method 04)
 	if strings.HasPrefix(targetPort, "probe:") {
 		markPeerConnectedInbound(authedPeerID, remoteHost, tc.ID, tc.ListenPort, 1)
-		switch {
-		case tc.ID == 4 || parts[0] == "CONNECT":
-			handleHTTPConnectProbeReply(conn)
-		case tc.ID == 5 || tunnelMode == "https-proxy":
-			handleHTTPSProxyProbeReply(conn)
-		case tc.ID == 6 || parts[0] == "RELAY" || tunnelMode == "tcp-relay":
-			handleTCPRelayProbeReply(conn)
-		case tc.ID == 7 || parts[0] == "STREAM" || tunnelMode == "tls-stream":
-			handleTLSStreamProbeReply(conn)
-		case tc.ID == 8 || parts[0] == "QUIC" || tunnelMode == "quic":
-			handleQUICStreamProbeReply(conn)
-		}
+		handleHTTPConnectProbeReply(conn)
 		return
 	}
 
@@ -938,18 +961,7 @@ func handleIncomingTunnelConn(conn net.Conn, peerID string, tc TunnelConfig) {
 
 	_ = conn.SetDeadline(time.Time{})
 
-	switch {
-	case tc.ID == 4 || parts[0] == "CONNECT":
-		handleHTTPConnectIncomingTraffic(conn, br, tc, targetPort)
-	case tc.ID == 5 || tunnelMode == "https-proxy":
-		handleHTTPSProxyIncomingTraffic(conn, br, tc, targetPort)
-	case tc.ID == 6 || parts[0] == "RELAY" || tunnelMode == "tcp-relay":
-		handleTCPRelayIncomingTraffic(conn, br, tc, targetPort)
-	case tc.ID == 7 || parts[0] == "STREAM" || tunnelMode == "tls-stream":
-		handleTLSStreamIncomingTraffic(conn, br, tc, targetPort)
-	case tc.ID == 8 || parts[0] == "QUIC" || tunnelMode == "quic":
-		handleQUICStreamIncomingTraffic(conn, br, tc, targetPort)
-	}
+	handleHTTPConnectIncomingTraffic(conn, br, tc, targetPort)
 }
 
 func acceptTrafficEntryLoop(ln net.Listener, peer ServerPeer, tc TunnelConfig, targetPort string) {
@@ -972,11 +984,11 @@ func handleTrafficEntryClient(client net.Conn, peer ServerPeer, tc TunnelConfig,
 	case 4:
 		forwardHTTPConnectTraffic(client, peer, tc, targetPort)
 	case 5:
-		forwardHTTPSProxyTraffic(client, peer, tc, targetPort)
+		forwardShadowTLSTraffic(client, peer, tc, targetPort)
 	case 6:
 		forwardTCPRelayTraffic(client, peer, tc, targetPort)
 	case 7:
-		forwardTLSStreamTraffic(client, peer, tc, targetPort)
+		forwardTrojanTraffic(client, peer, tc, targetPort)
 	case 8:
 		forwardQUICTraffic(client, peer, tc, targetPort)
 	case 9:
@@ -1235,11 +1247,11 @@ func probeSingleMethod(peer ServerPeer, tc TunnelConfig) MethodResult {
 	case 4:
 		res = probeHTTPConnect(peer, tc, localNodeID)
 	case 5:
-		res = probeHTTPSProxy(peer, tc, localNodeID)
+		res = probeShadowTLS(peer, tc, localNodeID)
 	case 6:
 		res = probeTCPRelay(peer, tc, localNodeID)
 	case 7:
-		res = probeTLSStream(peer, tc, localNodeID)
+		res = probeTrojan(peer, tc, localNodeID)
 	case 8:
 		res = probeQUIC(peer, tc, localNodeID)
 	case 9:
@@ -1296,10 +1308,14 @@ func probeSingleMethod(peer ServerPeer, tc TunnelConfig) MethodResult {
 
 func pushParitySyncOverMethod(peer ServerPeer, tc TunnelConfig, latencyMS int64) bool {
 	switch tc.ID {
+	case 5:
+		return pushShadowTLSParitySync(peer, tc, latencyMS)
 	case 28:
 		return pushRealityParitySync(peer, tc, latencyMS)
 	case 30:
 		return pushAnyTLSParitySync(peer, tc, latencyMS)
+	case 7:
+		return pushTrojanParitySync(peer, tc, latencyMS)
 	case 27:
 		return pushSpoofNativeParitySync(peer, tc, latencyMS)
 	case 26:
@@ -1350,6 +1366,9 @@ func pushParitySyncOverMethod(peer ServerPeer, tc TunnelConfig, latencyMS int64)
 		if pushQUICParitySync(peer, tc, latencyMS) {
 			return true
 		}
+		return pushQUICTCPFallbackParitySync(peer, tc, latencyMS)
+	case 6:
+		return pushTCPRelayParitySync(peer, tc, latencyMS)
 	}
 
 	stateMu.RLock()
@@ -1376,7 +1395,7 @@ func pushParitySyncOverMethod(peer ServerPeer, tc TunnelConfig, latencyMS int64)
 	}
 
 	var conn net.Conn = rawConn
-	if tc.ID != 6 {
+	{ // generic sync path: only method 04 (TLS) gets here
 		tlsConn := tls.Client(rawConn, &tls.Config{
 			ServerName:         sni,
 			InsecureSkipVerify: true, // self-signed carrier cert; authenticity enforced by pin below

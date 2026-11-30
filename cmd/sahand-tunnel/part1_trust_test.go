@@ -190,7 +190,7 @@ func TestPart1InitialPairingFingerprintVerification(t *testing.T) {
 		t.Fatalf("ComputeSigningKeyFingerprint failed: %v", err)
 	}
 
-	tmpDir := t.TempDir()
+	tmpDir := testTempDir(t)
 	t.Setenv("SAHAND_CONFIG", filepath.Join(tmpDir, "agent_config.json"))
 
 	agentCfg := Config{
