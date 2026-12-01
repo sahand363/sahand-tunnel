@@ -625,7 +625,12 @@ func spawnReverseTCPPoolSocket(peer ServerPeer, tc TunnelConfig, stopCh <-chan s
 	if err != nil || cmd[0] != revTCPActivateForward {
 		return
 	}
-	_ = poolConn.SetReadDeadline(time.Time{})
+	// Clear BOTH deadlines: dialRevTCPAuthenticated set a read+write deadline of
+	// dial time + 7 s. Clearing only the read side left the write deadline in
+	// place, so every activated pool socket stopped sending (agent -> master)
+	// 7 s after it was dialed: idle standby sockets failed their ACK and long
+	// downloads were cut off mid-stream.
+	_ = poolConn.SetDeadline(time.Time{})
 
 	portNum := int(binary.BigEndian.Uint16(cmd[1:3]))
 	targetPort := strconv.Itoa(portNum)

@@ -785,6 +785,11 @@ select:focus-visible {
   background: rgba(229, 169, 59, 0.12);
 }
 
+.sec-verified {
+  color: #22b8c9;
+  background: rgba(34, 184, 201, 0.13);
+}
+
 .sec-low {
   color: var(--red);
   background: rgba(224, 120, 120, 0.12);

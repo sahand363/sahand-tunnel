@@ -362,6 +362,47 @@ func handleNode(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(info)
 }
 
+// boundedHealth runs a runtime-health query (it shells out to systemctl, which
+// blocks while systemd reloads, e.g. right after Method 25's GRE unit is
+// written) for at most 1.5 s. On timeout it returns the last result for key
+// (or zero) and lets the query finish in the background to refresh the cache,
+// so GET /api/v1/state never stalls the panel.
+var (
+	healthCacheMu sync.Mutex
+	healthCache   = map[string]any{}
+	healthRunning = map[string]chan any{}
+)
+
+func boundedHealth(key string, query func() any, zero any) any {
+	healthCacheMu.Lock()
+	ch, running := healthRunning[key]
+	if !running {
+		ch = make(chan any, 1)
+		healthRunning[key] = ch
+		go func() {
+			v := query()
+			healthCacheMu.Lock()
+			healthCache[key] = v
+			delete(healthRunning, key)
+			healthCacheMu.Unlock()
+			ch <- v
+		}()
+	}
+	healthCacheMu.Unlock()
+	select {
+	case v := <-ch:
+		ch <- v // let other waiters on the same run see it too
+		return v
+	case <-time.After(1500 * time.Millisecond):
+		healthCacheMu.Lock()
+		defer healthCacheMu.Unlock()
+		if v, ok := healthCache[key]; ok {
+			return v
+		}
+		return zero
+	}
+}
+
 func handleState(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -377,18 +418,13 @@ func handleState(w http.ResponseWriter, r *http.Request) {
 		copy(tunnelsCopy, srv.Tunnels)
 		for j := range tunnelsCopy {
 			if tunnelsCopy[j].ID == 25 {
-				gf := normalizeGREFRPConfig(tunnelsCopy[j].GREFRP, tunnelsCopy[j].ListenPort, tunnelsCopy[j].ForwardPorts)
-				if diag, ok := GetGREFRPDiagnostics(srv.ID); ok {
-					gf.Diagnostics = diag
-				}
-				tunnelsCopy[j].GREFRP = gf
+				tunnelsCopy[j].GREFRP = normalizeGREFRPConfig(tunnelsCopy[j].GREFRP, tunnelsCopy[j].ListenPort, tunnelsCopy[j].ForwardPorts)
 			}
 			if tunnelsCopy[j].ID == 26 {
 				swg := normalizeSpoofWGConfig(tunnelsCopy[j].SpoofWG)
 				if swg.PeerPublicIP == "" && isValidIPv4String(srv.IP) {
 					swg.PeerPublicIP = srv.IP
 				}
-				swg.Health = querySpoofWGRuntimeHealth(swg)
 				tunnelsCopy[j].SpoofWG = swg
 			}
 			if tunnelsCopy[j].ID == 27 {
@@ -396,7 +432,6 @@ func handleState(w http.ResponseWriter, r *http.Request) {
 				if sn.PeerPublicIP == "" && isValidIPv4String(srv.IP) {
 					sn.PeerPublicIP = srv.IP
 				}
-				sn.Health = querySpoofNativeRuntimeHealth(srv.ID, sn)
 				tunnelsCopy[j].SpoofNative = sn
 			}
 		}
@@ -411,6 +446,33 @@ func handleState(w http.ResponseWriter, r *http.Request) {
 	aNoisePub := appCfg.AgentNoiseStaticPublicKey
 	trustedMasterSignPub := appCfg.TrustedMasterSigningPublicKey
 	stateMu.RUnlock()
+
+	// Runtime health runs outside stateMu: it shells out (systemctl is-active,
+	// wg show, the spoof binary), and systemctl blocks while systemd reloads.
+	// Holding the read lock across it stalled every config writer (panel saves,
+	// inbound/discovery updates) and, behind a waiting writer, every reader.
+	for i := range serversCopy {
+		for j := range serversCopy[i].Tunnels {
+			tc := &serversCopy[i].Tunnels[j]
+			switch tc.ID {
+			case 25:
+				if diag, ok := GetGREFRPDiagnostics(serversCopy[i].ID); ok && tc.GREFRP != nil {
+					tc.GREFRP.Diagnostics = diag
+				}
+			case 26:
+				if tc.SpoofWG != nil {
+					sw := *tc.SpoofWG
+					tc.SpoofWG.Health = boundedHealth("26:"+serversCopy[i].ID, func() any { return querySpoofWGRuntimeHealth(&sw) }, SpoofWGHealth{}).(SpoofWGHealth)
+				}
+			case 27:
+				if tc.SpoofNative != nil {
+					sn := *tc.SpoofNative
+					peerID := serversCopy[i].ID
+					tc.SpoofNative.Health = boundedHealth("27:"+peerID, func() any { return querySpoofNativeRuntimeHealth(peerID, &sn) }, SpoofNativeHealth{}).(SpoofNativeHealth)
+				}
+			}
+		}
+	}
 
 	mFP, _ := ComputeSigningKeyFingerprint(mSignPub)
 	if mFP == "" && trustedMasterSignPub != "" {
@@ -522,8 +584,11 @@ func handleServers(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var prevPeerID string
+	var prevPeer ServerPeer
+	prevRole := appCfg.Role
 	if len(appCfg.Servers) > 0 {
 		prevPeerID = appCfg.Servers[0].ID
+		prevPeer = appCfg.Servers[0]
 	}
 
 	fpToVerify := strings.TrimSpace(req.MasterKeyFingerprint)
@@ -545,7 +610,12 @@ func handleServers(w http.ResponseWriter, r *http.Request) {
 
 	if prevPeerID != "" && prevPeerID != peer.ID {
 		stopDiscoveryLoop(prevPeerID)
+		listenerSyncMu.Lock()
 		stopAllServerListeners(prevPeerID)
+		if gt, ok := findGRETunnel(prevPeer); ok {
+			teardownLinuxGRE(prevPeer, gt, prevRole)
+		}
+		listenerSyncMu.Unlock()
 	}
 	syncServerListeners(peer)
 	startDiscoveryLoop(peer.ID)
@@ -656,11 +726,18 @@ func handleServerAction(w http.ResponseWriter, r *http.Request) {
 
 	case "delete":
 		peerID := appCfg.Servers[idx].ID
+		removed := appCfg.Servers[idx]
+		role := appCfg.Role
 		appCfg.Servers = append(appCfg.Servers[:idx], appCfg.Servers[idx+1:]...)
 		_ = saveConfig(configPath(), appCfg)
 		stateMu.Unlock()
 		stopDiscoveryLoop(peerID)
+		listenerSyncMu.Lock()
 		stopAllServerListeners(peerID)
+		if gt, ok := findGRETunnel(removed); ok {
+			teardownLinuxGRE(removed, gt, role)
+		}
+		listenerSyncMu.Unlock()
 
 	default:
 		stateMu.Unlock()
@@ -1216,7 +1293,7 @@ func handleTunnelsUpdate(w http.ResponseWriter, r *http.Request) {
 				if updated.SpoofWG.PeerPublicIP == "" && isValidIPv4String(srv.IP) {
 					updated.SpoofWG.PeerPublicIP = srv.IP
 				}
-				updated.SpoofWG.Health = querySpoofWGRuntimeHealth(updated.SpoofWG)
+				// runtime health is computed by GET /api/v1/state, outside stateMu
 			}
 			if updated.ID == 27 {
 				prevNat := normalizeSpoofNativeConfig(srv.Tunnels[i].SpoofNative)
@@ -1238,7 +1315,7 @@ func handleTunnelsUpdate(w http.ResponseWriter, r *http.Request) {
 				if updated.SpoofNative.PeerPublicIP == "" && isValidIPv4String(srv.IP) {
 					updated.SpoofNative.PeerPublicIP = srv.IP
 				}
-				updated.SpoofNative.Health = querySpoofNativeRuntimeHealth(srv.ID, updated.SpoofNative)
+				// runtime health is computed by GET /api/v1/state, outside stateMu
 			}
 			if strings.TrimSpace(updated.SpeedLimitMBps) == "" {
 				updated.SpeedLimitMBps = "0"
@@ -1262,13 +1339,21 @@ func handleTunnelsUpdate(w http.ResponseWriter, r *http.Request) {
 	if tok, err := generatePeerToken(appCfg, *srv); err == nil {
 		srv.Token = tok
 	}
+	// An active method that is no longer enabled is cleared, and discovery is
+	// restarted so an enabled method takes over (also when nothing is active).
+	rediscover := clearActiveIfDisabled(srv) || (srv.Running && srv.ActiveMethodID == 0)
 	newVer := srv.ConfigVersion
 	newToken := srv.Token
 	peerCopy := *srv
 	_ = saveConfig(configPath(), appCfg)
 	stateMu.Unlock()
 
-	syncServerListeners(peerCopy)
+	// Listener resync and parity sync run in the background so the save
+	// returns at once (see scheduleListenerResync).
+	scheduleListenerResync(peerCopy)
+	if rediscover {
+		startDiscoveryLoop(peerCopy.ID)
+	}
 	go func() {
 		for _, tc := range peerCopy.Tunnels {
 			if tc.Implemented {
@@ -1361,13 +1446,21 @@ func handleBatchPortsUpdate(w http.ResponseWriter, r *http.Request) {
 	if tok, err := generatePeerToken(appCfg, *srv); err == nil {
 		srv.Token = tok
 	}
+	// An active method that is no longer enabled is cleared, and discovery is
+	// restarted so an enabled method takes over (also when nothing is active).
+	rediscover := clearActiveIfDisabled(srv) || (srv.Running && srv.ActiveMethodID == 0)
 	newVer := srv.ConfigVersion
 	newToken := srv.Token
 	peerCopy := *srv
 	_ = saveConfig(configPath(), appCfg)
 	stateMu.Unlock()
 
-	syncServerListeners(peerCopy)
+	// Listener resync and parity sync run in the background so the save
+	// returns at once (see scheduleListenerResync).
+	scheduleListenerResync(peerCopy)
+	if rediscover {
+		startDiscoveryLoop(peerCopy.ID)
+	}
 	go func() {
 		for _, tc := range peerCopy.Tunnels {
 			if tc.Implemented {

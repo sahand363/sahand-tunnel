@@ -210,6 +210,7 @@ type TunnelConfig = {
   traffic_type: string;
   implemented: boolean;
   experimental?: boolean;
+  verified?: boolean;
   enabled: boolean;
   listen_port: number;
   forward_ports: string;
@@ -281,14 +282,18 @@ function formatBytes(bytes: number): string {
   return `${val.toFixed(val >= 10 || idx === 0 ? 0 : 1)} ${units[idx]}`;
 }
 
-function maturityClass(experimental?: boolean, implemented?: boolean): string {
+// Maturity, lowest to highest: EXPERIMENTAL → VERIFIED (passed the real
+// two-server test outside Iran) → STABLE (validated from inside Iran).
+function maturityClass(experimental?: boolean, implemented?: boolean, verified?: boolean): string {
   if (implemented === false) return "sec-low";
-  return experimental ? "sec-mid" : "sec-high";
+  if (!experimental) return "sec-high";
+  return verified ? "sec-verified" : "sec-mid";
 }
 
-function maturityLabel(experimental?: boolean, implemented?: boolean): string {
+function maturityLabel(experimental?: boolean, implemented?: boolean, verified?: boolean): string {
   if (implemented === false) return "DISABLED";
-  return experimental ? "EXPERIMENTAL" : "STABLE";
+  if (!experimental) return "STABLE";
+  return verified ? "VERIFIED" : "EXPERIMENTAL";
 }
 
 function formatInitiatorFallback(role: Role, dir?: string, explicit?: string): string {
@@ -1505,8 +1510,8 @@ export default function App() {
                           <span>
                             #{String(t.id).padStart(2, "0")} {t.name}
                           </span>
-                          <span className={`sec-badge ${maturityClass(t.experimental, t.implemented)}`}>
-                            {maturityLabel(t.experimental, t.implemented)}
+                          <span className={`sec-badge ${maturityClass(t.experimental, t.implemented, t.verified)}`}>
+                            {maturityLabel(t.experimental, t.implemented, t.verified)}
                           </span>
                         </div>
 
@@ -2215,8 +2220,8 @@ export default function App() {
                           >
                             <span className="port-chip">:{tunnel.listen_port}</span>
 
-                            <span className={`sec-badge ${maturityClass(tunnel.experimental, tunnel.implemented)}`}>
-                              {maturityLabel(tunnel.experimental, tunnel.implemented)}
+                            <span className={`sec-badge ${maturityClass(tunnel.experimental, tunnel.implemented, tunnel.verified)}`}>
+                              {maturityLabel(tunnel.experimental, tunnel.implemented, tunnel.verified)}
                             </span>
 
                             {tunnel.id === 25 && tunnel.gre_frp?.diagnostics?.active_path && (

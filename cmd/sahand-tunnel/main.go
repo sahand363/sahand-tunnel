@@ -257,6 +257,15 @@ func runUninstall(reader *bufio.Reader) bool {
 	_ = exec.Command("systemctl", "stop", "sahand-tunnel").Run()
 	_ = exec.Command("systemctl", "disable", "sahand-tunnel").Run()
 
+	// Method 25 GRE interfaces, their systemd units and iptables rules
+	if cfg, ok, err := loadExistingConfig(configPath()); ok && err == nil {
+		for _, srv := range cfg.Servers {
+			if gt, found := findGRETunnel(srv); found {
+				teardownLinuxGRE(srv, gt, cfg.Role)
+			}
+		}
+	}
+
 	pathsToRemove := []string{
 		"/etc/systemd/system/sahand-tunnel.service",
 		"/usr/local/bin/sahand-tunnel-domain",

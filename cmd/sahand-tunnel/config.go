@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/hmac"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -269,6 +270,7 @@ type TunnelConfig struct {
 	TrafficType    string             `json:"traffic_type"`
 	Implemented    bool               `json:"implemented"`
 	Experimental   bool               `json:"experimental"`
+	Verified       bool               `json:"verified"` // passed the real two-server test (verifiedMethods); shown as VERIFIED unless STABLE
 	Enabled        bool               `json:"enabled"`
 	ListenPort     int                `json:"listen_port"`
 	ForwardPorts   string             `json:"forward_ports"`
@@ -425,6 +427,47 @@ var stableMethods = map[int]bool{
 }
 
 func isExperimentalMethod(id int) bool { return !stableMethods[id] }
+
+// verifiedMethods passed a real two-server test (2026-12-02, Master in France,
+// Agent in Finland, both outside Iran): the method connected, a 50 MB file went
+// through it with a matching SHA-256, and periodic transfers ran without a single
+// failure for one hour (all methods active at once). See CHANGELOG.md for the
+// results table. VERIFIED sits between EXPERIMENTAL and STABLE in the panel:
+// it is NOT a substitute for STABLE, which still requires a test from inside
+// Iran, so stableMethods is unchanged and a stable method is never shown as
+// VERIFIED.
+var verifiedMethods = map[int]bool{
+	1:  true, // WSS
+	2:  true, // gRPC
+	3:  true, // HTTP/2
+	4:  true, // HTTP CONNECT
+	5:  true, // ShadowTLS v3
+	6:  true, // TCP Relay (unencrypted)
+	7:  true, // Trojan (TLS + fallback)
+	8:  true, // QUIC
+	9:  true, // Rathole-style Reverse (Noise NK)
+	10: true, // Noise TCP Stealth
+	11: true, // Reverse TCP (unencrypted)
+	12: true, // SOCKS5 (unencrypted)
+	13: true, // SSH Tunnel
+	14: true, // Raw TCP (unencrypted)
+	15: true, // UDP Relay
+	17: true, // TLS over TCP
+	18: true, // HTTP Long Polling
+	19: true, // WebTransport
+	20: true, // mTLS Stream
+	21: true, // TCP Multiplex (unencrypted)
+	22: true, // WebSocket Multiplex
+	23: true, // HTTP Upgrade
+	// 24 SAHAND-RAW is not listed: 3 truncated transfers in the last minutes of
+	// the 1-hour run (it recovered afterwards). It stays STABLE regardless.
+	25: true, // GRE + TLS Carrier
+	28: true, // REALITY
+	29: true, // Hysteria2-style QUIC
+	30: true, // AnyTLS-style (padded TLS)
+}
+
+func isVerifiedMethod(id int) bool { return verifiedMethods[id] && !stableMethods[id] }
 
 // Method names are deliberately honest about what each driver does:
 //   - 05 is ShadowTLS v3 (shadowtls.go): the TLS handshake is relayed to a
@@ -599,33 +642,16 @@ func randomIntN(max int) int {
 	return int(n.Int64())
 }
 
+// pbkdf2SHA256 is PBKDF2-HMAC-SHA256 (RFC 8018). It uses the standard
+// library implementation, which reuses the HMAC state instead of allocating a
+// new HMAC per iteration: same output, ~3x faster (the 310k-round login check
+// took ~12 s of CPU on the 1 vCPU test VPS).
 func pbkdf2SHA256(password, salt []byte, iterations, keyLen int) []byte {
-	const hashLen = 32
-	blocks := (keyLen + hashLen - 1) / hashLen
-	result := make([]byte, 0, blocks*hashLen)
-
-	for block := 1; block <= blocks; block++ {
-		mac := hmac.New(sha256.New, password)
-		_, _ = mac.Write(salt)
-		_, _ = mac.Write([]byte{
-			byte(block >> 24), byte(block >> 16),
-			byte(block >> 8), byte(block),
-		})
-		u := mac.Sum(nil)
-		t := make([]byte, len(u))
-		copy(t, u)
-
-		for i := 1; i < iterations; i++ {
-			mac = hmac.New(sha256.New, password)
-			_, _ = mac.Write(u)
-			u = mac.Sum(nil)
-			for j := range t {
-				t[j] ^= u[j]
-			}
-		}
-		result = append(result, t...)
+	key, err := pbkdf2.Key(sha256.New, string(password), salt, iterations, keyLen)
+	if err != nil {
+		return make([]byte, keyLen) // never matches a stored hash
 	}
-	return result[:keyLen]
+	return key
 }
 
 func hashPassword(password string) (string, string, error) {
@@ -979,6 +1005,7 @@ func defaultTunnelsForServer() []TunnelConfig {
 			TrafficType:    item.SupportedTraffic,
 			Implemented:    item.Implemented,
 			Experimental:   isExperimentalMethod(item.ID),
+			Verified:       isVerifiedMethod(item.ID),
 			Enabled:        item.ID == 1,
 			ListenPort:     item.DefaultPort,
 			ForwardPorts:   strconv.Itoa(32000 + item.ID),
@@ -1044,6 +1071,7 @@ func normalizeTunnels(existing []TunnelConfig) []TunnelConfig {
 			cur.TrafficType = def.TrafficType
 			cur.Implemented = def.Implemented
 			cur.Experimental = def.Experimental
+			cur.Verified = def.Verified
 			if cur.ListenPort < 1024 ||
 				cur.ListenPort > 65535 ||
 				cur.ListenPort == 10200+def.ID ||

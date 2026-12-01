@@ -46,3 +46,48 @@ func TestExperimentalFlags(t *testing.T) {
 		}
 	}
 }
+
+// VERIFIED (real two-server test outside Iran) never replaces STABLE: the stable
+// list is unchanged and a stable method is never flagged as verified; verified
+// methods stay experimental and keep the flag through normalizeTunnels.
+func TestVerifiedFlags(t *testing.T) {
+	wantStable := map[int]bool{1: true, 2: true, 8: true, 10: true, 11: true, 20: true, 24: true}
+	if len(stableMethods) != len(wantStable) {
+		t.Fatalf("stable list changed: %v", stableMethods)
+	}
+	for id := range wantStable {
+		if !stableMethods[id] {
+			t.Fatalf("method %d must stay STABLE", id)
+		}
+	}
+	// The spoof methods could not be tested (both test datacenters filter
+	// spoofed sources), so they must never be VERIFIED.
+	if verifiedMethods[26] || verifiedMethods[27] {
+		t.Fatal("spoof methods 26/27 were not verified")
+	}
+	// 16 (only direct mode testable) and 24 (failed transfers in the 1-hour
+	// run) did not pass the test.
+	if verifiedMethods[16] || verifiedMethods[24] {
+		t.Fatal("methods 16/24 did not pass the two-server test")
+	}
+	stale := []TunnelConfig{}
+	for _, tc := range defaultTunnelsForServer() {
+		if stableMethods[tc.ID] && tc.Verified {
+			t.Fatalf("stable method %d must not be shown as VERIFIED", tc.ID)
+		}
+		if tc.Verified && !tc.Experimental {
+			t.Fatalf("verified method %d must still be experimental", tc.ID)
+		}
+		if !stableMethods[tc.ID] && verifiedMethods[tc.ID] != tc.Verified {
+			t.Fatalf("method %d: Verified=%v, list says %v", tc.ID, tc.Verified, verifiedMethods[tc.ID])
+		}
+		cp := tc
+		cp.Verified = !cp.Verified // a stale flag from an old config must be corrected
+		stale = append(stale, cp)
+	}
+	for _, tc := range normalizeTunnels(stale) {
+		if tc.Verified != isVerifiedMethod(tc.ID) {
+			t.Fatalf("normalizeTunnels kept a stale Verified flag on method %d", tc.ID)
+		}
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"sort"
 	"strconv"
@@ -238,16 +239,104 @@ func stopAllServerListeners(peerID string) {
 	}
 }
 
+// listenerSyncMu serialises syncServerListeners. Callers run concurrently (panel
+// save, discovery loop, every incoming parity sync on the agent); unserialised,
+// two runs interleaved stop/bind, the loser failed to bind ("address in use") and
+// then overwrote activeListeners, orphaning the winner's listeners. Those kept
+// serving a stale TunnelConfig (e.g. Enabled=false) forever and could no longer be
+// closed or rebound.
+var listenerSyncMu sync.Mutex
+
+func shortPeerID(id string) string {
+	if len(id) > 6 {
+		return id[:6]
+	}
+	return id
+}
+
+// Coalesced asynchronous resync for the panel save handlers: the HTTP request
+// returns as soon as the config is saved. At most one resync per peer waits;
+// it binds from the config current when it starts (syncServerListeners always
+// re-reads it under listenerSyncMu), so later saves are covered by it and the
+// listenerSyncMu serialisation (orphaned-listener fix) is kept.
+var (
+	resyncPendingMu sync.Mutex
+	resyncPending   = map[string]bool{}
+)
+
+func scheduleListenerResync(peer ServerPeer) {
+	resyncPendingMu.Lock()
+	if resyncPending[peer.ID] {
+		resyncPendingMu.Unlock()
+		return
+	}
+	resyncPending[peer.ID] = true
+	resyncPendingMu.Unlock()
+	go func() {
+		listenerSyncMu.Lock()
+		defer listenerSyncMu.Unlock()
+		resyncPendingMu.Lock()
+		delete(resyncPending, peer.ID)
+		resyncPendingMu.Unlock()
+		syncServerListenersLocked(peer)
+	}()
+}
+
 func syncServerListeners(peer ServerPeer) {
+	waitStart := time.Now()
+	listenerSyncMu.Lock()
+	defer listenerSyncMu.Unlock()
+	if w := time.Since(waitStart); w >= time.Second {
+		log.Printf("listener resync for peer %s waited %dms for a concurrent resync", shortPeerID(peer.ID), w.Milliseconds())
+	}
+	syncServerListenersLocked(peer)
+}
+
+// syncServerListenersLocked does the work; caller holds listenerSyncMu.
+func syncServerListenersLocked(peer ServerPeer) {
+
+	// A caller's snapshot may be older than the config a concurrent run applied;
+	// always bind from the current config of this peer when it is known.
+	stateMu.RLock()
+	for i := range appCfg.Servers {
+		if appCfg.Servers[i].ID == peer.ID {
+			peer = appCfg.Servers[i]
+			break
+		}
+	}
+	stateMu.RUnlock()
+
+	syncStart := time.Now()
 	stopAllServerListeners(peer.ID)
+	stopDur := time.Since(syncStart)
 
 	var bound []net.Listener
 	var boundUDP []net.PacketConn
 	tunnels := normalizeTunnels(peer.Tunnels)
 	bindEntries := shouldBindEntryPorts()
 
+	// Per-method start timing (logged only when a resync is slow).
+	var slowParts []string
+	lastID, lastStart := 0, time.Now()
+	markStart := func(id int) {
+		if lastID != 0 {
+			if d := time.Since(lastStart); d >= 100*time.Millisecond {
+				slowParts = append(slowParts, fmt.Sprintf("%02d=%dms", lastID, d.Milliseconds()))
+			}
+		}
+		lastID, lastStart = id, time.Now()
+	}
+	defer func() {
+		markStart(0)
+		if total := time.Since(syncStart); total >= time.Second {
+			log.Printf("listener resync for peer %s took %dms (stop %dms) slow: %s",
+				shortPeerID(peer.ID), total.Milliseconds(), stopDur.Milliseconds(), strings.Join(slowParts, " "))
+		}
+	}()
+
 	for _, tun := range tunnels {
 		tc := tun
+		markStart(tc.ID)
 		if !tc.Implemented {
 			continue
 		}
@@ -975,7 +1064,50 @@ func acceptTrafficEntryLoop(ln net.Listener, peer ServerPeer, tc TunnelConfig, t
 	}
 }
 
+// entryTunnelFor picks the method that carries a new connection accepted on a
+// master entry port. Each enabled method binds its own Forwarding Ports; when
+// several enabled methods list the same port, only the first binds it, and the
+// connection is carried by the current active method if that method lists the
+// port too. This is what makes the automatic method rotation move traffic: give
+// the methods you want to fail over between the same Forwarding Port. Otherwise
+// (port not listed by the active method, no active method) the binding method
+// carries it, as before.
+func entryTunnelFor(peer ServerPeer, tc TunnelConfig, targetPort string) (ServerPeer, TunnelConfig) {
+	stateMu.RLock()
+	defer stateMu.RUnlock()
+	if appCfg.Role != "master" {
+		return peer, tc
+	}
+	for i := range appCfg.Servers {
+		srv := &appCfg.Servers[i]
+		if srv.ID != peer.ID {
+			continue
+		}
+		if srv.ActiveMethodID <= 0 || srv.ActiveMethodID == tc.ID {
+			return peer, tc
+		}
+		for j := range srv.Tunnels {
+			at := srv.Tunnels[j]
+			if at.ID != srv.ActiveMethodID {
+				continue
+			}
+			if !at.Enabled || !at.Implemented {
+				return peer, tc
+			}
+			for _, fp := range parsePortList(at.ForwardPorts) {
+				if fp == targetPort {
+					return *srv, at
+				}
+			}
+			return peer, tc
+		}
+		return peer, tc
+	}
+	return peer, tc
+}
+
 func handleTrafficEntryClient(client net.Conn, peer ServerPeer, tc TunnelConfig, targetPort string) {
+	peer, tc = entryTunnelFor(peer, tc, targetPort)
 	switch tc.ID {
 	case 2:
 		forwardGRPCTraffic(client, peer, tc, targetPort)
@@ -1088,6 +1220,56 @@ func detachTunnels(srv *ServerPeer) {
 	srv.Tunnels = ts
 }
 
+// tunnelEnabled reports whether method id is enabled (Traffic Tunnel on) and
+// implemented in srv's config. Caller holds stateMu.
+func tunnelEnabled(srv *ServerPeer, id int) bool {
+	if srv == nil || id <= 0 {
+		return false
+	}
+	for i := range srv.Tunnels {
+		if srv.Tunnels[i].ID == id {
+			return srv.Tunnels[i].Enabled && srv.Tunnels[i].Implemented
+		}
+	}
+	return false
+}
+
+// clearActiveIfDisabled clears the active method when it is no longer enabled
+// (disabled in the panel, or synced disabled from the master) and reports
+// whether it did. Caller holds stateMu and should then restart discovery so an
+// enabled method takes over.
+func clearActiveIfDisabled(srv *ServerPeer) bool {
+	if srv == nil || srv.ActiveMethodID <= 0 || tunnelEnabled(srv, srv.ActiveMethodID) {
+		return false
+	}
+	srv.ActiveMethodID = 0
+	srv.ActiveMethod = ""
+	srv.ActivePort = 0
+	srv.ActiveSecurity = 0
+	srv.ActiveLatencyMS = 0
+	srv.ActiveDirection = ""
+	srv.LastInboundAt = 0
+	if srv.Running {
+		srv.Status = "TESTING"
+	}
+	return true
+}
+
+// inboundMaySetActive decides whether an inbound connection over methodID may
+// become the active method. A disabled method never does. On the master the
+// active method is chosen only by the master's own outbound probes: the master
+// carries the traffic (entry ports bind only there), and before, the agent's
+// probes and syncs (agent→master still working) kept re-marking the master
+// active on a method the master could no longer reach, so it never failed over.
+// An inbound connection on the master only records that the agent is alive
+// (LastInboundAt), which also wakes a scheduled retry.
+func inboundMaySetActive(srv *ServerPeer, role string, methodID int) bool {
+	if role == "master" {
+		return false
+	}
+	return tunnelEnabled(srv, methodID)
+}
+
 func markPeerConnectedInbound(peerID, remoteIP string, methodID, port int, latencyMS int64) {
 	stateMu.Lock()
 	defer stateMu.Unlock()
@@ -1098,6 +1280,12 @@ func markPeerConnectedInbound(peerID, remoteIP string, methodID, port int, laten
 	for i := range appCfg.Servers {
 		srv := &appCfg.Servers[i]
 		if srv.ID == peerID || srv.IP == remoteIP || len(appCfg.Servers) == 1 {
+			if !inboundMaySetActive(srv, appCfg.Role, methodID) {
+				if appCfg.Role == "master" && tunnelEnabled(srv, methodID) {
+					srv.LastInboundAt = time.Now().Unix()
+				}
+				break
+			}
 			srv.Status = "CONNECTED"
 			srv.Running = true
 			srv.NextRetryAt = ""
@@ -1200,10 +1388,24 @@ func processIncomingSync(localPeerID, remoteIP string, pkt SyncPacket) SyncRespo
 				srv.ConfigVersion = pkt.ConfigVersion
 				srv.SyncState = "synced"
 				go syncServerListeners(*srv)
+				if clearActiveIfDisabled(srv) && srv.Running {
+					go startDiscoveryLoop(srv.ID)
+				}
+			}
+			srv.SyncState = "synced"
+			if !inboundMaySetActive(srv, appCfg.Role, pkt.MethodID) {
+				// sync over a disabled method, or the master (which picks its
+				// active method itself): keys/config applied, active unchanged
+				if appCfg.Role == "master" && tunnelEnabled(srv, pkt.MethodID) {
+					srv.LastInboundAt = time.Now().Unix()
+				}
+				resp.ConfigVersion = srv.ConfigVersion
+				resp.Tunnels = srv.Tunnels
+				_ = saveConfig(configPath(), appCfg)
+				break
 			}
 			srv.Status = "CONNECTED"
 			srv.Running = true
-			srv.SyncState = "synced"
 			srv.NextRetryAt = ""
 			srv.ActiveDirection = "inbound"
 			srv.ActiveInitiator = initiator
@@ -1506,6 +1708,9 @@ func applySyncResponseToPeer(peerID string, resp SyncResponse) {
 				appCfg.Servers[i].Tunnels = normalizeTunnels(resp.Tunnels)
 				appCfg.Servers[i].ConfigVersion = resp.ConfigVersion
 				go syncServerListeners(appCfg.Servers[i])
+				if clearActiveIfDisabled(&appCfg.Servers[i]) && appCfg.Servers[i].Running {
+					go startDiscoveryLoop(appCfg.Servers[i].ID)
+				}
 			}
 			if resp.CertPin != "" {
 				appCfg.Servers[i].RemoteCertPin = resp.CertPin
@@ -1530,8 +1735,11 @@ func applySyncResponseToPeer(peerID string, resp SyncResponse) {
 func sortedTunnelIndices(tunnels []TunnelConfig) []int {
 	order := make([]int, 0, len(tunnels))
 	for i := range tunnels {
-		if isDNSLastResort(tunnels[i].ID) && !tunnels[i].Enabled {
-			continue // last-resort transport: only auto-selected when explicitly enabled
+		// Only methods whose Traffic Tunnel is enabled are candidates for the
+		// active method: before, discovery could pick (and the panel then showed)
+		// a disabled method because every method's server listener keeps running.
+		if !tunnels[i].Enabled || !tunnels[i].Implemented {
+			continue
 		}
 		order = append(order, i)
 	}
@@ -1680,6 +1888,34 @@ func isPeerAlreadyConnected(peerID string) bool {
 	return false
 }
 
+// discoveryRetryDelay is the wait after a discovery round in which no enabled
+// method answered. It used to be 10–30 min from the first failed round, so after
+// a short outage of every method the panel stayed on "RETRY SCHEDULED" (and the
+// master had no active method) for up to 30 min after the network came back.
+// Now: ~1, ~2, ~4 min, then the old 10–30 min (all with jitter).
+func discoveryRetryDelay(failedRounds int) time.Duration {
+	switch {
+	case failedRounds <= 1:
+		return time.Duration(60+randomIntN(31)) * time.Second
+	case failedRounds == 2:
+		return time.Duration(120+randomIntN(61)) * time.Second
+	case failedRounds == 3:
+		return time.Duration(240+randomIntN(121)) * time.Second
+	}
+	return time.Duration(10+randomIntN(21)) * time.Minute
+}
+
+func peerLastInboundAt(peerID string) int64 {
+	stateMu.RLock()
+	defer stateMu.RUnlock()
+	for i := range appCfg.Servers {
+		if appCfg.Servers[i].ID == peerID {
+			return appCfg.Servers[i].LastInboundAt
+		}
+	}
+	return 0
+}
+
 func startDiscoveryLoop(peerID string) {
 	discoveryMu.Lock()
 	if ch, ok := discoveryCancel[peerID]; ok {
@@ -1690,6 +1926,7 @@ func startDiscoveryLoop(peerID string) {
 	discoveryMu.Unlock()
 
 	go func() {
+		failedRounds := 0 // consecutive discovery rounds in which no enabled method answered
 		for {
 			select {
 			case <-stopCh:
@@ -1775,8 +2012,8 @@ func startDiscoveryLoop(peerID string) {
 					_ = saveConfig(configPath(), appCfg)
 					stateMu.Unlock()
 				} else if bestCandidate == nil {
-					retryMins := 10 + randomIntN(21)
-					retryDuration := time.Duration(retryMins) * time.Minute
+					failedRounds++
+					retryDuration := discoveryRetryDelay(failedRounds)
 					nextRetry := masterNow().Add(retryDuration)
 					updatedPeer.Status = "RETRY SCHEDULED"
 					updatedPeer.ActiveMethodID = 0
@@ -1788,13 +2025,16 @@ func startDiscoveryLoop(peerID string) {
 
 					retryTicker := time.NewTicker(5 * time.Second)
 					deadline := time.Now().Add(retryDuration)
+					inboundAtStart := peerLastInboundAt(peerID)
 					for time.Now().Before(deadline) {
 						select {
 						case <-stopCh:
 							retryTicker.Stop()
 							return
 						case <-retryTicker.C:
-							if isPeerAlreadyConnected(peerID) {
+							// connected meanwhile, or (master) the agent reached us
+							// over an enabled method: retry discovery now
+							if isPeerAlreadyConnected(peerID) || peerLastInboundAt(peerID) != inboundAtStart {
 								deadline = time.Now()
 							}
 						}
@@ -1802,6 +2042,7 @@ func startDiscoveryLoop(peerID string) {
 					retryTicker.Stop()
 					continue
 				} else {
+					failedRounds = 0
 					initiator := formatConnectionInitiator(localRole, "outbound")
 					updatedPeer.Status = "CONNECTED"
 					updatedPeer.ActiveMethodID = bestCandidate.ID
@@ -1847,7 +2088,10 @@ func startDiscoveryLoop(peerID string) {
 					return
 				}
 
-				if curPeer.ActiveDirection == "inbound" && time.Now().Unix()-curPeer.LastInboundAt < 240 {
+				// The master carries the traffic (entry ports bind only there), so it
+				// always checks its active method itself; recent inbound activity from
+				// the agent does not prove the master→agent direction still works.
+				if localRole != "master" && curPeer.ActiveDirection == "inbound" && time.Now().Unix()-curPeer.LastInboundAt < 240 {
 					continue
 				}
 
@@ -1859,7 +2103,17 @@ func startDiscoveryLoop(peerID string) {
 						break
 					}
 				}
-				if activeTun == nil {
+				if activeTun == nil || !activeTun.Enabled || !activeTun.Implemented {
+					stateMu.Lock()
+					for i := range appCfg.Servers {
+						if appCfg.Servers[i].ID == peerID {
+							if clearActiveIfDisabled(&appCfg.Servers[i]) {
+								_ = saveConfig(configPath(), appCfg)
+							}
+							break
+						}
+					}
+					stateMu.Unlock()
 					break
 				}
 				chk := probeSingleMethod(*curPeer, *activeTun)
@@ -1879,9 +2133,11 @@ func startDiscoveryLoop(peerID string) {
 				stillInboundAlive := false
 				for i := range appCfg.Servers {
 					if appCfg.Servers[i].ID == peerID {
-						if time.Now().Unix()-appCfg.Servers[i].LastInboundAt < 240 {
+						if localRole != "master" && time.Now().Unix()-appCfg.Servers[i].LastInboundAt < 240 {
 							stillInboundAlive = true
 						} else {
+							log.Printf("peer %s: active method %02d failed its health check (%s); looking for another enabled method",
+								shortPeerID(peerID), activeTun.ID, chk.ErrorReason)
 							appCfg.Servers[i].Status = "TESTING"
 							appCfg.Servers[i].ActiveMethodID = 0
 							appCfg.Servers[i].ActiveMethod = ""

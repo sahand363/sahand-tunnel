@@ -1363,7 +1363,19 @@ type rawMuxStream struct {
 	openAckCh   chan bool
 	closedRead  atomic.Bool
 	closedWrite atomic.Bool
+
+	// Send window: up to rawSendWindow segments in flight per stream (was
+	// stop-and-wait, i.e. one 1 KiB segment per RTT ≈ 25–30 KB/s cross-border).
+	inflight   chan struct{}
+	inflightWG sync.WaitGroup
+	sendErrMu  sync.Mutex
+	sendErr    error
 }
+
+// rawSendWindow bounds the segments a stream has in flight. It stays well below
+// the receiver's out-of-order buffer (128) and the 64-packet anti-replay window
+// is per packet sequence, which the window does not reorder.
+const rawSendWindow = 48
 
 func newRawMuxStream(sess *rawARQSession, id uint32, targetPort uint16) *rawMuxStream {
 	return &rawMuxStream{
@@ -1376,6 +1388,7 @@ func newRawMuxStream(sess *rawARQSession, id uint32, targetPort uint16) *rawMuxS
 		oooBuffer:   make(map[uint32][]byte),
 		readCh:      make(chan []byte, rawStreamBufferCap),
 		openAckCh:   make(chan bool, 1),
+		inflight:    make(chan struct{}, rawSendWindow),
 	}
 }
 
@@ -1387,27 +1400,35 @@ func (st *rawMuxStream) handleIncomingSegment(fragSeq uint32, payload []byte) {
 		return
 	}
 
-	_ = st.session.sendEncryptedARQFrame(rawARQFrame{
-		Cmd:        rawARQCmdACK,
-		StreamID:   st.id,
-		TargetPort: st.targetPort,
-		FragSeq:    fragSeq,
-		AckUna:     st.expectedSeq,
-	})
+	ack := func() {
+		_ = st.session.sendEncryptedARQFrame(rawARQFrame{
+			Cmd:        rawARQCmdACK,
+			StreamID:   st.id,
+			TargetPort: st.targetPort,
+			FragSeq:    fragSeq,
+			AckUna:     st.expectedSeq,
+		})
+	}
 
 	if fragSeq < st.expectedSeq {
+		ack() // duplicate: re-ACK so the sender stops retransmitting
 		return
 	}
 	if fragSeq > st.expectedSeq {
-		if len(st.oooBuffer) < 128 {
-			if _, exists := st.oooBuffer[fragSeq]; !exists {
-				cp := make([]byte, len(payload))
-				copy(cp, payload)
-				st.oooBuffer[fragSeq] = cp
+		if _, exists := st.oooBuffer[fragSeq]; !exists {
+			if len(st.oooBuffer) >= 128 {
+				// Not stored, so not ACKed: the sender retransmits it later.
+				// (ACKing a dropped segment lost it for good and stalled the stream.)
+				return
 			}
+			cp := make([]byte, len(payload))
+			copy(cp, payload)
+			st.oooBuffer[fragSeq] = cp
 		}
+		ack()
 		return
 	}
+	ack()
 
 	st.deliverChunkLocked(payload)
 	st.expectedSeq++
@@ -1487,20 +1508,49 @@ func (st *rawMuxStream) Write(p []byte) (int, error) {
 
 	total := 0
 	for len(p) > 0 {
+		if err := st.loadSendErr(); err != nil {
+			return total, err
+		}
 		chunk := p
 		if len(chunk) > rawMaxFragmentPayload {
 			chunk = p[:rawMaxFragmentPayload]
 		}
+		// Wait for a free window slot.
+		select {
+		case st.inflight <- struct{}{}:
+		case <-st.session.stopCh:
+			return total, io.ErrClosedPipe
+		}
 		seq := st.nextSendSeq
 		st.nextSendSeq++
-
-		if err := st.sendReliableSegment(seq, chunk); err != nil {
-			return total, err
-		}
+		cp := make([]byte, len(chunk)) // p belongs to the caller after Write returns
+		copy(cp, chunk)
+		st.inflightWG.Add(1)
+		go func(seq uint32, cp []byte) {
+			defer st.inflightWG.Done()
+			defer func() { <-st.inflight }()
+			if err := st.sendReliableSegment(seq, cp); err != nil {
+				st.storeSendErr(err)
+			}
+		}(seq, cp)
 		total += len(chunk)
 		p = p[len(chunk):]
 	}
 	return total, nil
+}
+
+func (st *rawMuxStream) loadSendErr() error {
+	st.sendErrMu.Lock()
+	defer st.sendErrMu.Unlock()
+	return st.sendErr
+}
+
+func (st *rawMuxStream) storeSendErr(err error) {
+	st.sendErrMu.Lock()
+	if st.sendErr == nil {
+		st.sendErr = err
+	}
+	st.sendErrMu.Unlock()
 }
 
 func (st *rawMuxStream) sendReliableSegment(fragSeq uint32, chunk []byte) error {
@@ -1555,6 +1605,9 @@ func (st *rawMuxStream) sendReliableSegment(fragSeq uint32, chunk []byte) error 
 }
 
 func (st *rawMuxStream) CloseWrite() error {
+	// FIN must follow every data segment: wait for the window to drain first
+	// (in-flight segments finish on ACK, on retransmission limit or on close).
+	st.inflightWG.Wait()
 	if st.closedWrite.CompareAndSwap(false, true) {
 		_ = st.session.sendEncryptedARQFrame(rawARQFrame{
 			Cmd:        rawARQCmdStreamFIN,

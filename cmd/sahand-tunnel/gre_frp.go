@@ -380,6 +380,24 @@ func resolveRoleOrderedGREIPs(cfg *GREFRPConfig, role string, peerID string) (lo
 	return mIP, aIP, normCIDR
 }
 
+// greRolePublicIPs returns (local, remote) public IPs for this node's GRE
+// endpoint. The gre_frp block is edited on the master and synced verbatim to the
+// agent, so its local/remote public IPs are the master's view; on the agent they
+// are swapped (remote = the agent's own address). The agent therefore always
+// uses its paired master's IP (peer.IP) as remote and auto-detects its local IP;
+// before, the agent built "ip tunnel ... local <self> remote <self>" and the GRE
+// path could never come up.
+func greRolePublicIPs(gf *GREFRPConfig, peer ServerPeer, role string) (localPub, remotePub string) {
+	if role == "agent" {
+		return "", strings.TrimSpace(peer.IP)
+	}
+	remotePub = strings.TrimSpace(gf.RemotePublicIP)
+	if remotePub == "" {
+		remotePub = strings.TrimSpace(peer.IP)
+	}
+	return strings.TrimSpace(gf.LocalPublicIP), remotePub
+}
+
 func buildGRESetupCommands(iface, localPubIP, remotePubIP, localPrivIP, remotePrivIP string, mtu int) [][]string {
 	if mtu <= 0 {
 		mtu = greFRPDefaultMTU
@@ -430,18 +448,27 @@ func applyLinuxGREInterface(peer ServerPeer, tc TunnelConfig, role string) (bool
 		return false, "UNPRIVILEGED (USER-SPACE MODE)"
 	}
 	gf := normalizeGREFRPConfig(tc.GREFRP, tc.ListenPort, tc.ForwardPorts)
-	remotePub := strings.TrimSpace(gf.RemotePublicIP)
-	if remotePub == "" {
-		remotePub = strings.TrimSpace(peer.IP)
-	}
+	localPub, remotePub := greRolePublicIPs(gf, peer, role)
 	if remotePub == "" || remotePub == "127.0.0.1" || remotePub == "::1" {
 		return true, "LOOPBACK READY"
 	}
-	localPub := strings.TrimSpace(gf.LocalPublicIP)
 	if localPub == "" {
 		localPub = resolveOutboundInterfaceIP(remotePub).String()
 	}
 	localPriv, remotePriv, _ := resolveRoleOrderedGREIPs(gf, role, peer.ID)
+
+	// Listener resyncs run on every panel save and every parity sync. Rebuilding
+	// the interface and reloading systemd each time took ~13 s per resync on a
+	// 1 vCPU VPS (most of it in "systemctl daemon-reload"), so skip the work
+	// when the interface already exists with the same parameters.
+	sig := strings.Join([]string{gf.GREInterfaceName, localPub, remotePub, localPriv, remotePriv, strconv.Itoa(gf.MTU)}, "|")
+	greAppliedMu.Lock()
+	prevSig := greApplied[peer.ID]
+	greAppliedMu.Unlock()
+	if prevSig == sig && greInterfaceExists(gf.GREInterfaceName) {
+		ensureGREAcceptRule(remotePub)
+		return true, fmt.Sprintf("UP (%s: %s ↔ %s)", gf.GREInterfaceName, localPriv, remotePriv)
+	}
 
 	cmds := buildGRESetupCommands(gf.GREInterfaceName, localPub, remotePub, localPriv, remotePriv, gf.MTU)
 	for idx, args := range cmds {
@@ -452,18 +479,90 @@ func applyLinuxGREInterface(peer ServerPeer, tc TunnelConfig, role string) (bool
 	}
 
 	// Allow IP Protocol 47 (GRE) from the paired remote public IP
-	_ = exec.Command("iptables", "-C", "INPUT", "-p", "47", "-s", remotePub, "-j", "ACCEPT").Run()
-	_ = exec.Command("iptables", "-I", "INPUT", "-p", "47", "-s", remotePub, "-j", "ACCEPT").Run()
+	// (insert only when absent: this runs on every listener resync, and inserting
+	// unconditionally piled up one duplicate rule per config save/sync)
+	ensureGREAcceptRule(remotePub)
 
-	// Persist systemd service if /etc/systemd/system is writable
+	// Persist systemd service if /etc/systemd/system is writable (reload
+	// systemd only when the unit actually changed)
 	unitName := fmt.Sprintf("sahand-gre-%s.service", peer.ID)
 	unitPath := filepath.Join("/etc/systemd/system", unitName)
 	unitContent := generateGRESystemdUnit(peer.ID, gf.GREInterfaceName, localPub, remotePub, localPriv, remotePriv, gf.MTU)
-	if err := os.WriteFile(unitPath, []byte(unitContent), 0644); err == nil {
-		_ = exec.Command("systemctl", "daemon-reload").Run()
-		_ = exec.Command("systemctl", "enable", unitName).Run()
+	if cur, err := os.ReadFile(unitPath); err != nil || string(cur) != unitContent {
+		if err := os.WriteFile(unitPath, []byte(unitContent), 0644); err == nil {
+			_ = exec.Command("systemctl", "daemon-reload").Run()
+			_ = exec.Command("systemctl", "enable", unitName).Run()
+		}
 	}
+	greAppliedMu.Lock()
+	greApplied[peer.ID] = sig
+	greAppliedMu.Unlock()
 	return true, fmt.Sprintf("UP (%s: %s ↔ %s)", gf.GREInterfaceName, localPriv, remotePriv)
+}
+
+var (
+	greAppliedMu sync.Mutex
+	greApplied   = map[string]string{} // peerID -> parameters of the GRE interface this process set up
+)
+
+func greInterfaceExists(iface string) bool {
+	_, err := net.InterfaceByName(iface)
+	return err == nil
+}
+
+// GRE (IP protocol 47) accept rule for the paired peer. Inserted only when
+// absent: this runs on every listener resync.
+func ensureGREAcceptRule(remotePub string) {
+	if exec.Command("iptables", "-C", "INPUT", "-p", "47", "-s", remotePub, "-j", "ACCEPT").Run() != nil {
+		_ = exec.Command("iptables", "-I", "INPUT", "-p", "47", "-s", remotePub, "-j", "ACCEPT").Run()
+	}
+}
+
+// removeGREAcceptRules deletes every copy of the GRE accept rule for remotePub
+// (older versions inserted duplicates).
+func removeGREAcceptRules(remotePub string) {
+	if net.ParseIP(strings.TrimSpace(remotePub)) == nil {
+		return
+	}
+	for i := 0; i < 200; i++ {
+		if exec.Command("iptables", "-C", "INPUT", "-p", "47", "-s", remotePub, "-j", "ACCEPT").Run() != nil {
+			return
+		}
+		if exec.Command("iptables", "-D", "INPUT", "-p", "47", "-s", remotePub, "-j", "ACCEPT").Run() != nil {
+			return
+		}
+	}
+}
+
+// teardownLinuxGRE removes this peer's GRE interface, its systemd unit and its
+// iptables accept rules. Used when Method 25 is disabled, when the peer is
+// deleted and on uninstall. Cheap when nothing is there (one interface lookup,
+// one stat and one "iptables -C").
+func teardownLinuxGRE(peer ServerPeer, tc TunnelConfig, role string) {
+	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
+		return
+	}
+	gf := normalizeGREFRPConfig(tc.GREFRP, tc.ListenPort, tc.ForwardPorts)
+	_, remotePub := greRolePublicIPs(gf, peer, role)
+	greAppliedMu.Lock()
+	delete(greApplied, peer.ID)
+	greAppliedMu.Unlock()
+	unitPath := filepath.Join("/etc/systemd/system", fmt.Sprintf("sahand-gre-%s.service", peer.ID))
+	_, unitErr := os.Stat(unitPath)
+	if greInterfaceExists(gf.GREInterfaceName) || unitErr == nil {
+		removeLinuxGREInterface(peer.ID, gf.GREInterfaceName)
+	}
+	removeGREAcceptRules(remotePub)
+}
+
+// findGRETunnel returns the peer's Method 25 config.
+func findGRETunnel(peer ServerPeer) (TunnelConfig, bool) {
+	for _, t := range peer.Tunnels {
+		if t.ID == 25 {
+			return t, true
+		}
+	}
+	return TunnelConfig{}, false
 }
 
 func removeLinuxGREInterface(peerID string, iface string) {
@@ -706,9 +805,7 @@ func startGREFRPServer(peer ServerPeer, tc TunnelConfig) (net.Listener, []net.Li
 	gf.PrivateSubnetCIDR = cidr
 	gf.LocalPrivateIP = localPriv
 	gf.RemotePrivateIP = remotePriv
-	if gf.RemotePublicIP == "" {
-		gf.RemotePublicIP = strings.TrimSpace(peer.IP)
-	}
+	_, gf.RemotePublicIP = greRolePublicIPs(gf, peer, role)
 	tc.GREFRP = gf
 
 	rt := &greFRPRuntime{
@@ -724,7 +821,15 @@ func startGREFRPServer(peer ServerPeer, tc TunnelConfig) (net.Listener, []net.Li
 	}
 	rt.activePath.Store(greFRPPathGRE)
 
-	_, greStat := applyLinuxGREInterface(peer, tc, role)
+	// The kernel GRE interface (and its iptables rule and systemd unit) only
+	// exists while Method 25 is enabled; the TLS carrier listener below keeps
+	// running like every other method's server listener.
+	greStat := "DISABLED (no GRE interface)"
+	if tc.Enabled {
+		_, greStat = applyLinuxGREInterface(peer, tc, role)
+	} else {
+		teardownLinuxGRE(peer, tc, role)
+	}
 	rt.greStatus.Store(greStat)
 	rt.appendLog(fmt.Sprintf("GRE interface initialized: %s (subnet %s)", greStat, cidr))
 
@@ -1837,6 +1942,9 @@ func ExecuteGREFRPServiceAction(peerID string, action string) (string, error) {
 
 	switch action {
 	case "reapply_gre":
+		greAppliedMu.Lock()
+		delete(greApplied, peerID)
+		greAppliedMu.Unlock()
 		ok, status := applyLinuxGREInterface(*peer, *tc, role)
 		if !ok {
 			return status, nil
@@ -1849,6 +1957,7 @@ func ExecuteGREFRPServiceAction(peerID string, action string) (string, error) {
 
 	case "uninstall":
 		stopGREFRPPeerResources(peerID)
+		teardownLinuxGRE(*peer, *tc, role)
 		removeLinuxGREInterface(peerID, gf.GREInterfaceName)
 		for _, path := range legacyFRPConfigPaths(peerID) {
 			_ = os.Remove(path)

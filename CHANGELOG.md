@@ -1,5 +1,92 @@
 # Changelog
 
+## 2026-12-02 — Real two-server test of all 30 methods; VERIFIED badge; 4 fixes
+
+### Test setup
+- Two fresh VPS outside Iran, Ubuntu 22.04 x86_64, 1 vCPU / 1 GB: **Master** 217.60.252.186 (France), **Agent** 185.194.38.173 (Finland). RTT ≈ 37 ms; direct TCP throughput (iperf3, 6 s) ≈ 55 Mbit/s ≈ 6.9 MB/s each way, so every TCP method below is capped by the link, not by the tunnel.
+- Installed manually exactly like install.sh (init with `--role`/`--admin-password-stdin`, same systemd unit), paired through the panel API (`/api/v1/servers` on both sides), driven through `/api/v1/tunnels` and `/api/v1/tunnels/ping` like the UI.
+- Test service on the Agent: an HTTP server on 127.0.0.1:32001–32030 (the default Forwarding Port of each method, `32000+ID`). Data path: `curl` on the Master → `127.0.0.1:320NN` (Master entry port) → tunnel → Agent `127.0.0.1:320NN`.
+- Per method, alone (all other methods disabled): enable → "connected" = first 1 MiB transfer with a matching SHA-256 (first attempt right after the save, then every 2 s, so connect times have ~2 s granularity and include the parity sync to the Agent); 3 panel pings (`/api/v1/tunnels/ping`, median; the probe includes the method's own handshake, so it is higher than the 37 ms RTT for TLS-based methods); then a 50 MiB random file, SHA-256 checked.
+- Stability: all passing methods enabled **at the same time** for 1 hour (the design binds each method's own entry ports, so they run side by side), each method fetching a 1 MiB file (16: 64 KiB) every 30 s with a SHA-256 check. "Drops, first 3 min" is the first 3 minutes of that window. The service logged no errors or panics on either node during the hour. Method 27 was not part of the hour (it cannot start here).
+- Spoofing: a raw-socket test showed that both datacenters drop packets with a forged source address (only the real source arrived, in both directions), so the spoof paths of 26/27 cannot be tested on this pair.
+
+### Fixes (found by this test)
+- **Listeners (all methods, mostly visible on the Agent): `syncServerListeners` is now serialised** (`listenerSyncMu`, engine.go) and always binds from the peer's current config. Concurrent runs (panel save, discovery loop, each incoming parity sync) interleaved stop/bind; the loser failed to bind and overwrote `activeListeners`, orphaning the winner's listeners, which kept serving a stale `TunnelConfig` (e.g. `Enabled=false`) and could no longer be closed or rebound. Symptom: after enabling a method on the Master, its data was refused by the Agent forever (seen on 02 gRPC and 03 HTTP/2: probe OK, every forwarded connection reset).
+- **11 Reverse TCP: activated pool sockets lost their write side after 7 s** (reverse_tcp.go). `dialRevTCPAuthenticated` sets a read+write deadline; the pool socket only cleared the read deadline after activation, so Agent→Master writes failed 7 s after the socket was dialed: idle standby sockets failed their ACK and every download longer than a few seconds was cut (50 MB transfer truncated at 34.9 MB). Now both deadlines are cleared.
+- **24 SAHAND-RAW: send window instead of stop-and-wait** (sahand_raw.go). Each stream sent one 1 KiB segment per round trip (≈ 0.028 MB/s over 37 ms RTT; a 50 MB transfer was impossible). Streams now keep up to 48 segments in flight (`rawSendWindow`, below the receiver's 128-segment reorder buffer); `Write` copies the caller's buffer, a send error is reported on the next `Write`, and `CloseWrite` waits for the window to drain before sending FIN. Receiver fix: a segment dropped because the reorder buffer is full is no longer ACKed (before it was ACKed and lost, which stalls the stream). Wire format unchanged. Result: 1.27 MB/s on `raw_ip`, 50 MB SHA-256 OK. **Still open:** in the 1-hour run 24 had 3 truncated 1 MiB transfers (curl rc 18/28, SHA mismatch) at 18:43, 18:44 and 18:45 UTC, the last 3 minutes of the hour, after 117 clean ones; 3/3 transfers were OK when re-checked right after the run. Cause not found yet, so 24 is not VERIFIED (it stays STABLE).
+- **25 GRE + TLS Carrier: the Agent built its GRE tunnel to itself** (gre_frp.go). The `gre_frp` block is edited on the Master and synced verbatim, so on the Agent `remote_public_ip` was the Agent's own address (`ip tunnel … local <self> remote <self>`); the GRE path never came up and traffic silently used the public-IP TLS fallback. New `greRolePublicIPs`: the Agent always uses its paired Master IP as remote and auto-detects its local IP. After the fix both sides report `active_path: GRE` and 10.77.x.1 ↔ 10.77.x.2 pings at ~37 ms.
+- **25: duplicate iptables rules.** The GRE `INPUT -p 47 -s <peer> -j ACCEPT` rule was inserted on every listener resync (its `-C` check was ignored); 70+ duplicates piled up on each node during the test. It is now inserted only when absent.
+
+### VERIFIED badge
+- New `verifiedMethods` (config.go, next to `stableMethods`) and `TunnelConfig.verified` (set like `experimental` in the defaults and by `normalizeTunnels`). The panel shows **VERIFIED** (teal) for an experimental method that passed this test — between EXPERIMENTAL (amber) and STABLE (green). **STABLE is unchanged** (it still requires a test from inside Iran) and a STABLE method is never shown as VERIFIED; the stable methods that passed are listed in `verifiedMethods` for the record only. Test: `TestVerifiedFlags` (hardening_test.go).
+- VERIFIED = connected + 50 MiB transfer with a matching SHA-256 + no failed transfer in the 1-hour window. Not verified: 24 (3 failed transfers in the hour, see above), 16 (only `direct` mode could be tested, no delegated domain / recursive resolver; ~0.017 MB/s), 26 and 27 (spoofing impossible on this pair; 26 only ran over its unspoofed fallback, 27 does not start without spoof IPs and the external core).
+- Throughput numbers are link-limited (≈ 6.9 MB/s line rate) and were measured from outside Iran: they say nothing about DPI resistance or behaviour on Iranian networks.
+
+### Results
+MB/s = 50 MiB transfer with the method alone. Ping = median of 3 panel pings (includes the method's handshake). 1-hour transfers = 1 MiB (16: 64 KiB) every 30 s with all tested methods active at once; 28–30 started last in the staggered start, so they got 119 slots.
+
+| ID | Method | Connected | Connect (s) | Ping (ms) | MB/s (50 MB) | SHA-256 | Drops, first 3 min | 1-hour transfers | Verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | WSS | yes | 2.57 | 149 | 6.547 | OK | 0/6 | 120/120 ok | VERIFIED |
+| 2 | gRPC | yes | 2.72 | 150 | 6.714 | OK | 0/6 | 120/120 ok | VERIFIED |
+| 3 | HTTP/2 | yes | 2.56 | 116 | 6.728 | OK | 0/6 | 120/120 ok | VERIFIED |
+| 4 | HTTP CONNECT | yes | 2.55 | 117 | 6.568 | OK | 0/6 | 120/120 ok | VERIFIED |
+| 5 | ShadowTLS v3 | yes | 2.66 | 196 | 6.743 | OK | 0/6 | 120/120 ok | VERIFIED |
+| 6 | TCP Relay (unencrypted) | yes | 2.51 | 79 | 6.584 | OK | 0/6 | 120/120 ok | VERIFIED |
+| 7 | Trojan (TLS + fallback) | yes | 2.53 | 115 | 6.607 | OK | 0/6 | 120/120 ok | VERIFIED |
+| 8 | QUIC | yes | 2.61 | 36 | 6.168 | OK | 0/6 | 120/120 ok | VERIFIED |
+| 9 | Rathole-style Reverse (Noise NK) | yes | 2.63 | 184 | 6.579 | OK | 0/6 | 120/120 ok | VERIFIED |
+| 10 | Noise TCP Stealth | yes | 2.55 | 115 | 6.605 | OK | 0/6 | 120/120 ok | VERIFIED |
+| 11 | Reverse TCP (unencrypted) | yes | 2.52 | 147 | 6.642 | OK | 0/6 | 120/120 ok | VERIFIED (after fix) |
+| 12 | SOCKS5 (unencrypted) | yes | 2.64 | 183 | 6.546 | OK | 0/6 | 120/120 ok | VERIFIED |
+| 13 | SSH Tunnel | yes | 3.04 | 43 | 6.715 | OK | 0/6 | 120/120 ok | VERIFIED |
+| 14 | Raw TCP (unencrypted) | yes | 2.57 | 109 | 6.598 | OK | 0/6 | 120/120 ok | VERIFIED |
+| 15 | UDP Relay | yes | 2.53 | 46 | 6.605 | OK | 0/6 | 120/120 ok | VERIFIED |
+| 16 | DNS Tunnel (dnstt-style, slow) | yes | — | 45 | 0.017 | OK (1 MB) | 0/6 | 120/120 ok | NOT VERIFIED (works only in `direct` UDP mode (no delegated domain / recursive resolver here); ~0.017 MB/s, 50 MB not attempted) |
+| 17 | TLS over TCP | yes | 2.58 | 150 | 6.584 | OK | 0/6 | 120/120 ok | VERIFIED |
+| 18 | HTTP Long Polling | yes | 2.63 | 120 | 6.747 | OK | 0/6 | 120/120 ok | VERIFIED |
+| 19 | WebTransport | yes | 2.44 | 81 | 6.473 | OK | 0/6 | 120/120 ok | VERIFIED |
+| 20 | mTLS Stream | yes | 2.62 | 155 | 6.584 | OK | 0/6 | 120/120 ok | VERIFIED |
+| 21 | TCP Multiplex (unencrypted) | yes | 0.67 | 42 | 5.96 | OK | 0/6 | 120/120 ok | VERIFIED |
+| 22 | WebSocket Multiplex | yes | 0.66 | 40 | 5.862 | OK | 0/6 | 120/120 ok | VERIFIED |
+| 23 | HTTP Upgrade | yes | 2.56 | 149 | 6.588 | OK | 0/6 | 120/120 ok | VERIFIED |
+| 24 | SAHAND-RAW | yes | 0.88 | 39 | 1.274 | OK | 0/6 | 117/120 ok, 3 fail | NOT VERIFIED (3 truncated 1 MiB transfers (SHA mismatch) between 18:43 and 18:46 UTC, the last 3 minutes of the hour; 3/3 transfers OK when re-checked right after the soak. Stays STABLE (list unchanged)) |
+| 25 | GRE + TLS Carrier | yes | 2.71 | 148 | 6.255 | OK | 0/6 | 120/120 ok | VERIFIED (after fix (GRE path)) |
+| 26 | Spoof + WireGuard | yes | 2.58 | 151 | 6.508 | OK | 0/6 | 120/120 ok | NOT TESTABLE (both datacenters drop spoofed-source packets (BCP38); data only went over the unspoofed direct-TLS fallback) |
+| 27 | Spoof Pipe (external spoof-tunnel core) | no | — | — | — | — | n/a | n/a | NOT TESTABLE (strict real-spoof needs spoof IPs + external core; both datacenters drop spoofed-source packets (BCP38)) |
+| 28 | REALITY | yes | 2.67 | 196 | 6.729 | OK | 0/6 | 119/119 ok | VERIFIED |
+| 29 | Hysteria2-style QUIC | yes | 2.54 | 154 | 5.921 | OK | 0/6 | 119/119 ok | VERIFIED |
+| 30 | AnyTLS-style (padded TLS) | yes | 2.67 | 151 | 6.74 | OK | 0/6 | 119/119 ok | VERIFIED |
+
+### Follow-up (same day): stale active method, GRE leftovers, slow saves, automatic method rotation
+
+**How the rotation works (after this change).** Only methods whose Traffic Tunnel is **enabled** are candidates; they are tried in order of security score (highest first, then ID; 16 DNS always last). The **Master** health-checks its active method itself every 65–110 s (random jitter) with the method's own probe; when the probe fails it clears the active method, tries the enabled methods in that order and makes the first that answers (probe + parity sync) active. It does not switch back when a better method recovers; it only moves on failure. When no enabled method answers it retries after ~1, ~2, ~4 min and then every 10–30 min (a connection from the Agent over an enabled method triggers an earlier retry). The Agent runs the same loop for its own view. There is no panel setting for this; "Next method" in the panel still forces a switch.
+**Traffic follows the active method only on shared Forwarding Ports.** Every enabled method binds its own Forwarding Ports on the Master. When several enabled methods list the **same** port, the first binds it and each new connection on it is carried by the current active method (if that method lists the port; otherwise, or with no active method, by the binding method). A port listed by one method only always uses that method, as before. So: give the methods you want to fail over between the same Forwarding Port.
+
+**Fixes**
+- **Stale active method (panel showed 25 after it was disabled and only 01 was enabled).** Every implemented method's server listener runs whether or not its Traffic Tunnel is enabled, and discovery/rotation tried *all* implemented methods, so a disabled method (25, highest score among those that answered) could become active and stay active; inbound probes and syncs over any method also set the active method. Now: candidates are enabled methods only (`sortedTunnelIndices`); an inbound connection over a disabled method never sets it; when a save (or a synced config on the Agent) disables the active method it is cleared and discovery restarts at once (`clearActiveIfDisabled`); the health loop drops an active method that is no longer enabled. Live: enable only 25 → active 25; enable 01 + disable 25 → Master panel showed 01 WSS 1 s after the saves (Agent panel checked later: 08/QUIC, the method the Master was using then).
+- **Rotation never left a method the Master could no longer reach.** The Master skipped its own health check while the Agent had connected to it in the last 240 s, and the Agent's probes/syncs (Agent→Master still working) re-marked the Master's active method. The Master now always checks its active method itself, and on the Master only its own outbound probes choose the active method (an inbound connection only records that the Agent is alive). Before, traffic did not move either: each entry port was bound to one method (by code reading; the old build was not rotation-tested live) — see shared ports above, `entryTunnelFor`.
+- **After every method failed, recovery took up to 30 min** (first retry 10–30 min; traffic came back through the fallback but the panel showed RETRY SCHEDULED with no active method, measured: next retry 22 min after the network came back). Now ~1/2/4 min backoff, then 10–30 min (`discoveryRetryDelay`).
+- **GRE leftovers (25).** The GRE interface, its `INPUT -p 47` accept rule and `sahand-gre-<peer>.service` were created whenever 25's listener started (always, enabled or not) and never removed. Now they exist only while 25 is enabled; disabling 25, deleting the peer, re-pairing the Agent to another Master, the GRE "uninstall" action and `sahand` menu uninstall remove the interface, the unit and every copy of the rule (`teardownLinuxGRE`). The leftovers on both test servers were removed by this code path (the first listener resync after the update, 25 disabled). Not done: stopping the service does not tear GRE down (an enabled 25 keeps its unit by design).
+- **Slow saves (~16 s) and login timeouts.** Measured with timing logs: each save ran a full listener resync synchronously, and 13–14 s of it was Method 25 rebuilding the GRE interface and running `systemctl daemon-reload` + `enable` (5.5 s per daemon-reload on the Master VPS) — on every save, even with 25 disabled. Meanwhile `GET /api/v1/state` held the config read lock while shelling out to `systemctl is-active`/`wg` for 26/27, which blocks while systemd reloads, so writers and then all readers queued behind it. Fixes: the GRE interface is rebuilt only when its parameters change and systemd is reloaded only when the unit file changes; save handlers return after saving the config and run the listener resync in the background (`scheduleListenerResync`: coalesced, still serialised by `listenerSyncMu` and always binding from the current config, so the orphaned-listener fix holds); 26/27 runtime health is queried outside the lock with a 1.5 s cap (last value otherwise); a resync ≥ 1 s is now logged with its slow methods. Login was CPU-bound: PBKDF2 (310 000 rounds) allocated a new HMAC per round; it now uses the standard library (`crypto/pbkdf2`, same output — test vectors and old-vs-new test added).
+  - Before (Master, 9→20 methods enabled): 15 saves 15.1–19.9 s; login 12–16 s. After (20 methods enabled, 41 saves toggling them): 0.01–1.9 s, most ≤ 0.1 s; login 3.0–4.1 s. `GET /api/v1/state` while 25's GRE unit is being installed: 13 s → ≤ 5 s.
+
+**Rotation test (live pair, final build except where noted).** Methods 01 WSS, 08 QUIC, 10 Noise, 21 TCP Mux enabled, all with Forwarding Port 32100 (+ a test HTTP server on the Agent at 127.0.0.1:32100); a 1 MiB fetch through the Master every second; blocking = `iptables -I INPUT -p tcp/udp --dport <method listen port> -j DROP` on the Agent, earlier blocks kept in place. Recovery = from the block to the first of 5 consecutive good fetches; the health-check jitter (65–110 s) dominates it.
+
+| Block | Old → new | Traffic back after | Panel |
+|---|---|---|---|
+| 01 (build before the retry-backoff change) | 01 → 10 | 19.9 s | correct (10) |
+| 10 (01 still blocked, same build) | 10 → 08 | 91.4 s | correct (08) |
+| 08 (01, 10 blocked, same build) | 08 → 21 | 68.6 s | correct (21) |
+| unblock all | stayed on 21 (no switch back), 0 failed fetches in 232 s | — | correct |
+| block all, then unblock (same build) | none → RETRY SCHEDULED | traffic 2.9 s after unblock (fallback), panel stuck on RETRY SCHEDULED (next retry in 22 min) | wrong → fixed by the backoff |
+| 10 (final build) | 10 → 01 | 56.4 s | correct (01) |
+| 01 (10 blocked, final build) | 01 → 08 | 40.2 s | correct (08) |
+| block all, then unblock (final build) | detected 96 s, RETRY SCHEDULED 117 s, retries at 197 s and 237 s | ≤ 4 s after unblock (a retry round was running) | correct (08 CONNECTED) |
+
+Tests added (rotation_test.go): enabled-only candidates, active cleared when disabled, inbound over a disabled method ignored, master inbound never sets the active method, shared-port dispatch follows the active method (and never to a disabled one), retry backoff, PBKDF2 vectors/compatibility, 25 disabled → no GRE interface.
+
+
 ## Round 3: real 05 ShadowTLS v3, 07 Trojan; wire v3 for 10/24; smux for 21/22; binary framing 06/08; FRP removed from 25; 27 audit
 
 ### Panel: target server cards
