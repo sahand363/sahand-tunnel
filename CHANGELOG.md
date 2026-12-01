@@ -2,6 +2,10 @@
 
 ## Round 3: real 05 ShadowTLS v3, 07 Trojan; wire v3 for 10/24; smux for 21/22; binary framing 06/08; FRP removed from 25; 27 audit
 
+### Panel: target server cards
+- Tunnels tab: the TARGET SERVER dropdown is now a row of large server cards. The server being viewed glows (accent border, pulsing halo, glowing name, VIEWING badge); the others are dimmed and greyed until hovered. Each card shows name, IP, status and the active method.
+- The TUNNEL METHODS heading now names the server the list belongs to.
+
 ### SSH menu
 - New header box: panel address (domain URL when Domain & SSL is set, otherwise `http://<public-ip>:<port>`), role, live service state, and the menu command.
 - New shortcut command `sahand` (created by install.sh, removed by Uninstall); `sahand-tunnel menu` still works.

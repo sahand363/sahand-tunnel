@@ -1985,25 +1985,56 @@ export default function App() {
         {activeTab === "tunnels" && (
           <section className="page-section">
             <div className="tunnels-toolbar">
-              <div className="server-selector-group">
-                <label htmlFor="tunnel-server-select">TARGET SERVER</label>
-                <select
-                  id="tunnel-server-select"
-                  className="server-select"
-                  value={selectedServer?.id || ""}
-                  onChange={(e) => handleSelectServer(e.target.value)}
-                  disabled={servers.length === 0}
-                >
-                  {servers.length === 0 ? (
-                    <option value="">No servers available</option>
-                  ) : (
-                    servers.map((srv) => (
-                      <option key={srv.id} value={srv.id}>
-                        {srv.name} ({srv.ip}) — {srv.status}
-                      </option>
-                    ))
+              <div className="server-selector-group server-picker">
+                <span className="server-picker-label">
+                  TARGET SERVER
+                  {servers.length > 1 && (
+                    <span className="server-picker-hint">click a server to switch</span>
                   )}
-                </select>
+                </span>
+                {servers.length === 0 ? (
+                  <div className="server-card server-card-empty">No servers available</div>
+                ) : (
+                  <div className="server-cards" role="radiogroup" aria-label="Target server">
+                    {servers.map((srv) => {
+                      const isActive = srv.id === selectedServer?.id;
+                      const stateClass =
+                        srv.status === "CONNECTED"
+                          ? "is-up"
+                          : srv.status === "TESTING"
+                            ? "is-testing"
+                            : "is-down";
+                      return (
+                        <button
+                          key={srv.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={isActive}
+                          className={`server-card ${stateClass} ${isActive ? "is-selected" : "is-dimmed"}`}
+                          onClick={() => handleSelectServer(srv.id)}
+                        >
+                          <span className="server-card-top">
+                            <span className="server-card-icon">
+                              <Server size={18} />
+                            </span>
+                            {isActive && <span className="server-card-badge">VIEWING</span>}
+                          </span>
+                          <span className="server-card-name">{srv.name}</span>
+                          <span className="server-card-ip">{srv.ip}</span>
+                          <span className="server-card-status">
+                            <span className="server-card-dot" />
+                            {srv.status}
+                            {srv.status === "CONNECTED" && srv.active_method_id > 0 && (
+                              <span className="server-card-method">
+                                · #{String(srv.active_method_id).padStart(2, "0")} {srv.active_method}
+                              </span>
+                            )}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               {role === "agent" && (
@@ -2026,6 +2057,9 @@ export default function App() {
                 <div className="list-heading tunnel-heading">
                   <span>TUNNEL METHODS</span>
                   <span className="item-count">{selectedServer.tunnels.length}</span>
+                  <span className="tunnel-heading-server">
+                    for <strong>{selectedServer.name}</strong> ({selectedServer.ip})
+                  </span>
                 </div>
 
                 <div className="tunnel-list">
