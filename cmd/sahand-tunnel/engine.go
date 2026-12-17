@@ -208,20 +208,18 @@ func stopAllServerListeners(peerID string) {
 	stopQUICPeerResources(peerID)
 	stopRatholePeerResources(peerID)
 	stopNoiseStealthPeerResources(peerID)
-	stopReverseTCPPeerResources(peerID)
-	stopSOCKS5PeerResources(peerID)
-	stopSSHTunnelPeerResources(peerID)
-	stopUDPRelayPeerResources(peerID)
 	stopDNSTransportPeerResources(peerID)
 	stopWebTransportPeerResources(peerID)
 	stopHysteriaPeerResources(peerID)
-	stopTCPMultiplexPeerResources(peerID)
 	stopWSMultiplexPeerResources(peerID)
 	stopSahandRawPeerResources(peerID)
 	stopGREFRPPeerResources(peerID)
 	stopSpoofWGPeerResources(peerID)
 	stopSpoofNativePeerResources(peerID)
 	stopAnyTLSPeerResources(peerID)
+	stopKCPFECPeerResources(peerID)
+	stopChameleonPeerResources(peerID)
+	stopPCKPeerResources(peerID)
 
 	engineMu.Lock()
 	defer engineMu.Unlock()
@@ -445,47 +443,9 @@ func syncServerListenersLocked(peer ServerPeer) {
 			continue
 		}
 
-		// Method 23 (HTTP Upgrade): Genuine RFC 9110 Section 7.8 / Xray httpupgrade (101 Switching Protocols + Raw Stream)
-		if tc.ID == 23 {
-			if ln, err := startHTTPUpgradeServerListener(peer, tc); err == nil {
-				bound = append(bound, ln)
-			}
-			if tc.Enabled && peer.IP != "" && bindEntries {
-				forwardPorts := parsePortList(tc.ForwardPorts)
-				for _, fp := range forwardPorts {
-					targetPort := fp
-					entryLn, err := net.Listen("tcp", "0.0.0.0:"+targetPort)
-					if err == nil {
-						bound = append(bound, entryLn)
-						go acceptTrafficEntryLoop(entryLn, peer, tc, targetPort)
-					}
-				}
-			}
-			continue
-		}
-
 		// Method 22 (WebSocket Multiplex): RFC 6455 WebSocket over TLS carrying an smux v2 session (mux_smux.go)
 		if tc.ID == 22 {
 			if ln, err := startWSMultiplexServerListener(peer, tc); err == nil {
-				bound = append(bound, ln)
-			}
-			if tc.Enabled && peer.IP != "" && bindEntries {
-				forwardPorts := parsePortList(tc.ForwardPorts)
-				for _, fp := range forwardPorts {
-					targetPort := fp
-					entryLn, err := net.Listen("tcp", "0.0.0.0:"+targetPort)
-					if err == nil {
-						bound = append(bound, entryLn)
-						go acceptTrafficEntryLoop(entryLn, peer, tc, targetPort)
-					}
-				}
-			}
-			continue
-		}
-
-		// Method 21 (TCP Multiplex): HMAC-authenticated raw TCP carrying an smux v2 session (mux_smux.go)
-		if tc.ID == 21 {
-			if ln, err := startTCPMultiplexServerListener(peer, tc); err == nil {
 				bound = append(bound, ln)
 			}
 			if tc.Enabled && peer.IP != "" && bindEntries {
@@ -583,25 +543,6 @@ func syncServerListenersLocked(peer ServerPeer) {
 			continue
 		}
 
-		// Method 17 (TLS over TCP): Record-Layer Authenticated TLS over TCP
-		if tc.ID == 17 {
-			if ln, err := startTLSOverTCPServerListener(peer, tc); err == nil {
-				bound = append(bound, ln)
-			}
-			if tc.Enabled && peer.IP != "" && bindEntries {
-				forwardPorts := parsePortList(tc.ForwardPorts)
-				for _, fp := range forwardPorts {
-					targetPort := fp
-					entryLn, err := net.Listen("tcp", "0.0.0.0:"+targetPort)
-					if err == nil {
-						bound = append(bound, entryLn)
-						go acceptTrafficEntryLoop(entryLn, peer, tc, targetPort)
-					}
-				}
-			}
-			continue
-		}
-
 		// Method 16 (DNS Tunnel): dnstt-style authoritative DNS server (UDP+TCP) carrying KCP+smux
 		if tc.ID == 16 {
 			uConn, tLn := startDNSTransportServer(peer, tc)
@@ -621,114 +562,6 @@ func syncServerListenersLocked(peer ServerPeer) {
 						go acceptTrafficEntryLoop(entryLn, peer, tc, targetPort)
 						if udpEntry := startDNSTransportUDPEntryForwarder(peer, tc, targetPort); udpEntry != nil {
 							boundUDP = append(boundUDP, udpEntry)
-						}
-					}
-				}
-			}
-			continue
-		}
-
-		// Method 15 (UDP Relay): Authenticated Binary UDP Datagram Relay + Companion Stream Carrier
-		if tc.ID == 15 {
-			uConn, tLn := startUDPRelayServer(peer, tc)
-			if uConn != nil {
-				boundUDP = append(boundUDP, uConn)
-			}
-			if tLn != nil {
-				bound = append(bound, tLn)
-			}
-			if tc.Enabled && peer.IP != "" && bindEntries {
-				forwardPorts := parsePortList(tc.ForwardPorts)
-				for _, fp := range forwardPorts {
-					targetPort := fp
-					entryLn, err := net.Listen("tcp", "0.0.0.0:"+targetPort)
-					if err == nil {
-						bound = append(bound, entryLn)
-						go acceptTrafficEntryLoop(entryLn, peer, tc, targetPort)
-						if udpEntry := startUDPRelayEntryForwarder(peer, tc, targetPort); udpEntry != nil {
-							boundUDP = append(boundUDP, udpEntry)
-						}
-					}
-				}
-			}
-			continue
-		}
-
-		// Method 14 (Raw TCP): Zero-ASCII Binary Preamble + Unframed Raw TCP Splicing
-		if tc.ID == 14 {
-			if ln, err := startRawTCPServerListener(peer, tc); err == nil {
-				bound = append(bound, ln)
-			}
-			if tc.Enabled && peer.IP != "" && bindEntries {
-				forwardPorts := parsePortList(tc.ForwardPorts)
-				for _, fp := range forwardPorts {
-					targetPort := fp
-					entryLn, err := net.Listen("tcp", "0.0.0.0:"+targetPort)
-					if err == nil {
-						bound = append(bound, entryLn)
-						go acceptTrafficEntryLoop(entryLn, peer, tc, targetPort)
-					}
-				}
-			}
-			continue
-		}
-
-		// Method 13 (SSH Tunnel): Genuine RFC 4251-4254 SSH-2 Server & direct-tcpip Channels
-		if tc.ID == 13 {
-			if ln, err := startSSHTunnelServerListener(peer, tc); err == nil {
-				bound = append(bound, ln)
-			}
-			if tc.Enabled && peer.IP != "" && bindEntries {
-				forwardPorts := parsePortList(tc.ForwardPorts)
-				for _, fp := range forwardPorts {
-					targetPort := fp
-					entryLn, err := net.Listen("tcp", "0.0.0.0:"+targetPort)
-					if err == nil {
-						bound = append(bound, entryLn)
-						go acceptTrafficEntryLoop(entryLn, peer, tc, targetPort)
-					}
-				}
-			}
-			continue
-		}
-
-		// Method 12 (SOCKS5): Genuine RFC 1928 + RFC 1929 SOCKS5 Server (TCP CONNECT + UDP ASSOCIATE)
-		if tc.ID == 12 {
-			if ln, err := startSOCKS5ServerListener(peer, tc); err == nil {
-				bound = append(bound, ln)
-			}
-			if tc.Enabled && peer.IP != "" && bindEntries {
-				forwardPorts := parsePortList(tc.ForwardPorts)
-				for _, fp := range forwardPorts {
-					targetPort := fp
-					entryLn, err := net.Listen("tcp", "0.0.0.0:"+targetPort)
-					if err == nil {
-						bound = append(bound, entryLn)
-						go acceptTrafficEntryLoop(entryLn, peer, tc, targetPort)
-						if udpEntry := startSOCKS5UDPEntryForwarder(peer, tc, targetPort); udpEntry != nil {
-							boundUDP = append(boundUDP, udpEntry)
-						}
-					}
-				}
-			}
-			continue
-		}
-
-		// Method 11 (Reverse TCP): Warm Reverse Socket Pool + Control Channel
-		if tc.ID == 11 {
-			if ln, err := startReverseTCPServerListener(peer, tc); err == nil {
-				bound = append(bound, ln)
-			}
-			if tc.Enabled && peer.IP != "" {
-				startReverseTCPClientWorker(peer, tc)
-				if bindEntries {
-					forwardPorts := parsePortList(tc.ForwardPorts)
-					for _, fp := range forwardPorts {
-						targetPort := fp
-						entryLn, err := net.Listen("tcp", "0.0.0.0:"+targetPort)
-						if err == nil {
-							bound = append(bound, entryLn)
-							go acceptTrafficEntryLoop(entryLn, peer, tc, targetPort)
 						}
 					}
 				}
@@ -846,6 +679,21 @@ func syncServerListenersLocked(peer ServerPeer) {
 			continue
 		}
 
+		// Methods 31–33 (BackPack-style, experimental, manual-only): own
+		// listener + entry ports, see kcp_fec.go, chameleon.go, pck.go.
+		if tc.ID == kcpfecMethodID {
+			bound = append(bound, startKCPFECPeerListeners(peer, tc, bindEntries)...)
+			continue
+		}
+		if tc.ID == chameleonMethodID {
+			bound = append(bound, startChameleonPeerListeners(peer, tc, bindEntries)...)
+			continue
+		}
+		if tc.ID == pckMethodID {
+			bound = append(bound, startPCKPeerListeners(peer, tc, bindEntries)...)
+			continue
+		}
+
 		// Method 30 (AnyTLS-style padded TLS): own listener + entry ports, see anytls.go.
 		if tc.ID == 30 {
 			bound = append(bound, startAnyTLSPeerListeners(peer, tc, bindEntries)...)
@@ -863,22 +711,18 @@ func syncServerListenersLocked(peer ServerPeer) {
 		}
 
 		listenAddr := fmt.Sprintf("0.0.0.0:%d", tc.ListenPort)
-		var ln net.Listener
-		var err error
-		if tc.ID == 6 {
-			ln, err = net.Listen("tcp", listenAddr)
-		} else {
-			nextProtos := []string{"http/1.1"}
-			if tc.ID == 8 {
-				nextProtos = quicTCPFallbackALPN
-			}
-			tlsCfg := &tls.Config{
-				Certificates: []tls.Certificate{localCert},
-				MinVersion:   tls.VersionTLS12,
-				NextProtos:   nextProtos,
-			}
-			ln, err = tls.Listen("tcp", listenAddr, tlsCfg)
+		// Remaining generic listener: the TCP/TLS fallback of 08 (QUIC). Every
+		// other method returns above with its own server; a slot reaching
+		// this point without a driver (should not happen) binds nothing.
+		if tc.ID != 8 {
+			continue
 		}
+		tlsCfg := &tls.Config{
+			Certificates: []tls.Certificate{localCert},
+			MinVersion:   tls.VersionTLS12,
+			NextProtos:   quicTCPFallbackALPN,
+		}
+		ln, err := tls.Listen("tcp", listenAddr, tlsCfg)
 
 		if err == nil {
 			bound = append(bound, ln)
@@ -924,133 +768,12 @@ func handleIncomingTunnelConn(conn net.Conn, peerID string, tc TunnelConfig) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 
-	// Method 06 and the TCP fallback of 08 use binary framing (tunnel_binframe.go).
-	if tc.ID == 6 || tc.ID == 8 {
+	// Only the TCP fallback of 08 is served by this generic listener; it uses
+	// binary framing (tunnel_binframe.go). The text/HTTP CONNECT path of the
+	// removed method 04 is gone.
+	if tc.ID == 8 {
 		handleBinaryTunnelConn(conn, peerID, tc)
-		return
 	}
-
-	remoteHost, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
-
-	br := bufio.NewReader(conn)
-	firstLine, err := br.ReadString('\n')
-	if err != nil {
-		return
-	}
-
-	// A raw HTTP/2 preface is not served here: method 03 runs its own
-	// x/net/http2 server on its own port.
-	if strings.HasPrefix(firstLine, "PRI * HTTP/2.0") {
-		return
-	}
-
-	parts := strings.Fields(firstLine)
-	if len(parts) < 2 {
-		return
-	}
-
-	var targetPort, syncPayloadB64, timeHeader, authHeader string
-	for {
-		line, err := br.ReadString('\n')
-		if err != nil || line == "\r\n" || line == "\n" {
-			break
-		}
-		low := strings.ToLower(line)
-		if strings.HasPrefix(low, "x-sahand-sync:") {
-			syncPayloadB64 = strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
-		} else if strings.HasPrefix(low, "x-sahand-time:") {
-			timeHeader = strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
-		} else if strings.HasPrefix(low, "proxy-authorization:") {
-			authHeader = strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
-		}
-	}
-
-	// Method 04 carries the target in the CONNECT request line
-	// ("CONNECT probe:<n>" or "CONNECT 127.0.0.1:<port>"); parity sync is a
-	// GET with X-Sahand-Sync. Nothing else is accepted on this listener.
-	if parts[0] == "CONNECT" {
-		if strings.HasPrefix(parts[1], "probe:") {
-			targetPort = parts[1]
-		} else if idx := strings.LastIndex(parts[1], ":"); idx >= 0 {
-			targetPort = parts[1][idx+1:]
-		}
-	}
-
-	// Every request on this listener must be authenticated with the pairing
-	// secret of the peer the listener is bound to (see tunnel_auth.go). The
-	// purpose binds the credential to the sync payload / probe / target port.
-	var purpose string
-	switch {
-	case syncPayloadB64 != "":
-		purpose = tunnelSyncPurpose(syncPayloadB64)
-	case strings.HasPrefix(targetPort, "probe:"):
-		purpose = tunnelProbePurpose(strings.TrimPrefix(targetPort, "probe:"))
-	default:
-		purpose = tunnelForwardPurpose(targetPort)
-	}
-	authedPeerID, authErr := verifyTunnelAuthHeader(authHeader, peerID, purpose)
-	if authErr != nil {
-		rejectTunnelRequest(conn)
-		return
-	}
-
-	if timeHeader != "" {
-		applyMasterTimeHeader(timeHeader)
-	}
-
-	// Engine 1: Config Sync & Lifeline Handshake (authenticated above)
-	if syncPayloadB64 != "" {
-		raw, err := base64.StdEncoding.DecodeString(syncPayloadB64)
-		if err != nil {
-			return
-		}
-		var pkt SyncPacket
-		if json.Unmarshal(raw, &pkt) != nil {
-			return
-		}
-		if pkt.PeerID != "" && pkt.PeerID != authedPeerID {
-			rejectTunnelRequest(conn)
-			return
-		}
-		resp := processIncomingSync(authedPeerID, remoteHost, pkt)
-		respBytes, _ := json.Marshal(resp)
-		_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n"))
-		_, _ = conn.Write(respBytes)
-		return
-	}
-
-	// Only method 04 (HTTP CONNECT) uses this text path; anything that is not
-	// a CONNECT gets the same rejection as a failed credential.
-	if parts[0] != "CONNECT" || tc.ID != 4 {
-		rejectTunnelRequest(conn)
-		return
-	}
-
-	// Engine 1: Discovery Probe (Method 04)
-	if strings.HasPrefix(targetPort, "probe:") {
-		markPeerConnectedInbound(authedPeerID, remoteHost, tc.ID, tc.ListenPort, 1)
-		handleHTTPConnectProbeReply(conn)
-		return
-	}
-
-	// Engine 2: Actual Traffic Forwarding (strictly requires Traffic Tunnel toggle to be ON)
-	if !tc.Enabled {
-		_, _ = conn.Write([]byte("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"))
-		return
-	}
-
-	// Only ports explicitly listed in this tunnel's ForwardPorts may be
-	// relayed to 127.0.0.1 (empty request = first configured port).
-	allowedPort, portErr := authorizeWSSTargetPort(tc, targetPort)
-	if portErr != nil {
-		rejectTunnelRequest(conn)
-		return
-	}
-	targetPort = allowedPort
-
-	_ = conn.SetDeadline(time.Time{})
-
-	handleHTTPConnectIncomingTraffic(conn, br, tc, targetPort)
 }
 
 func acceptTrafficEntryLoop(ln net.Listener, peer ServerPeer, tc TunnelConfig, targetPort string) {
@@ -1113,12 +836,8 @@ func handleTrafficEntryClient(client net.Conn, peer ServerPeer, tc TunnelConfig,
 		forwardGRPCTraffic(client, peer, tc, targetPort)
 	case 3:
 		forwardHTTP2Traffic(client, peer, tc, targetPort)
-	case 4:
-		forwardHTTPConnectTraffic(client, peer, tc, targetPort)
 	case 5:
 		forwardShadowTLSTraffic(client, peer, tc, targetPort)
-	case 6:
-		forwardTCPRelayTraffic(client, peer, tc, targetPort)
 	case 7:
 		forwardTrojanTraffic(client, peer, tc, targetPort)
 	case 8:
@@ -1127,18 +846,8 @@ func handleTrafficEntryClient(client net.Conn, peer ServerPeer, tc TunnelConfig,
 		forwardRatholeTraffic(client, peer, tc, targetPort)
 	case 10:
 		forwardNoiseStealthTraffic(client, peer, tc, targetPort)
-	case 11:
-		forwardReverseTCPTraffic(client, peer, tc, targetPort)
-	case 12:
-		forwardSOCKS5Traffic(client, peer, tc, targetPort)
-	case 13:
-		forwardSSHTunnelTraffic(client, peer, tc, targetPort)
-	case 14, 15:
-		forwardRawTCPTraffic(client, peer, tc, targetPort)
 	case 16:
 		forwardDNSTransportTraffic(client, peer, tc, targetPort)
-	case 17:
-		forwardTLSOverTCPTraffic(client, peer, tc, targetPort)
 	case 18:
 		forwardHTTPLongPollingTraffic(client, peer, tc, targetPort)
 	case 19:
@@ -1147,12 +856,8 @@ func handleTrafficEntryClient(client net.Conn, peer ServerPeer, tc TunnelConfig,
 		forwardHysteriaTraffic(client, peer, tc, targetPort)
 	case 20:
 		forwardMTLSStreamTraffic(client, peer, tc, targetPort)
-	case 21:
-		forwardTCPMultiplexTraffic(client, peer, tc, targetPort)
 	case 22:
 		forwardWSMultiplexTraffic(client, peer, tc, targetPort)
-	case 23:
-		forwardHTTPUpgradeTraffic(client, peer, tc, targetPort)
 	case 24:
 		forwardSahandRawTraffic(client, peer, tc, targetPort)
 	case 25:
@@ -1165,6 +870,12 @@ func handleTrafficEntryClient(client net.Conn, peer ServerPeer, tc TunnelConfig,
 		forwardRealityTraffic(client, peer, tc, targetPort)
 	case 30:
 		forwardAnyTLSTraffic(client, peer, tc, targetPort)
+	case kcpfecMethodID:
+		forwardKCPFECTraffic(client, peer, tc, targetPort)
+	case chameleonMethodID:
+		forwardChameleonTraffic(client, peer, tc, targetPort)
+	case pckMethodID:
+		forwardPCKTraffic(client, peer, tc, targetPort)
 	default:
 		forwardWSSTraffic(client, peer, tc, targetPort)
 	}
@@ -1264,8 +975,8 @@ func clearActiveIfDisabled(srv *ServerPeer) bool {
 // An inbound connection on the master only records that the agent is alive
 // (LastInboundAt), which also wakes a scheduled retry.
 func inboundMaySetActive(srv *ServerPeer, role string, methodID int) bool {
-	if role == "master" {
-		return false
+	if role == "master" || isManualOnlyMethod(methodID) {
+		return false // manual-only slots (31–33) never become the active method
 	}
 	return tunnelEnabled(srv, methodID)
 }
@@ -1383,7 +1094,7 @@ func processIncomingSync(localPeerID, remoteIP string, pkt SyncPacket) SyncRespo
 			if _, err := decodeHexExact(pkt.MasterNoiseStaticPublicKey, 32); err == nil && srv.MasterNoiseStaticPublicKey == "" {
 				srv.MasterNoiseStaticPublicKey = strings.ToLower(strings.TrimSpace(pkt.MasterNoiseStaticPublicKey))
 			}
-			if appCfg.Role == "agent" && len(pkt.Tunnels) == 30 && pkt.ConfigVersion >= srv.ConfigVersion {
+			if appCfg.Role == "agent" && acceptSyncedTunnelCount(len(pkt.Tunnels)) && pkt.ConfigVersion >= srv.ConfigVersion {
 				srv.Tunnels = normalizeTunnels(pkt.Tunnels)
 				srv.ConfigVersion = pkt.ConfigVersion
 				srv.SyncState = "synced"
@@ -1465,12 +1176,8 @@ func probeSingleMethod(peer ServerPeer, tc TunnelConfig) MethodResult {
 		res = probeGRPC(peer, tc, localNodeID)
 	case 3:
 		res = probeHTTP2(peer, tc, localNodeID)
-	case 4:
-		res = probeHTTPConnect(peer, tc, localNodeID)
 	case 5:
 		res = probeShadowTLS(peer, tc, localNodeID)
-	case 6:
-		res = probeTCPRelay(peer, tc, localNodeID)
 	case 7:
 		res = probeTrojan(peer, tc, localNodeID)
 	case 8:
@@ -1479,20 +1186,8 @@ func probeSingleMethod(peer ServerPeer, tc TunnelConfig) MethodResult {
 		res = probeRathole(peer, tc, localNodeID)
 	case 10:
 		res = probeNoiseStealth(peer, tc, localNodeID)
-	case 11:
-		res = probeReverseTCP(peer, tc, localNodeID)
-	case 12:
-		res = probeSOCKS5(peer, tc, localNodeID)
-	case 13:
-		res = probeSSHTunnel(peer, tc, localNodeID)
-	case 14:
-		res = probeRawTCP(peer, tc, localNodeID)
-	case 15:
-		res = probeUDPRelay(peer, tc, localNodeID)
 	case 16:
 		res = probeDNSTransport(peer, tc, localNodeID)
-	case 17:
-		res = probeTLSOverTCP(peer, tc, localNodeID)
 	case 18:
 		res = probeHTTPLongPolling(peer, tc, localNodeID)
 	case 19:
@@ -1501,12 +1196,8 @@ func probeSingleMethod(peer ServerPeer, tc TunnelConfig) MethodResult {
 		res = probeHysteria(peer, tc, localNodeID)
 	case 20:
 		res = probeMTLSStream(peer, tc, localNodeID)
-	case 21:
-		res = probeTCPMultiplex(peer, tc, localNodeID)
 	case 22:
 		res = probeWSMultiplex(peer, tc, localNodeID)
-	case 23:
-		res = probeHTTPUpgrade(peer, tc, localNodeID)
 	case 24:
 		res = probeSahandRaw(peer, tc, localNodeID)
 	case 25:
@@ -1519,6 +1210,12 @@ func probeSingleMethod(peer ServerPeer, tc TunnelConfig) MethodResult {
 		res = probeReality(peer, tc, localNodeID)
 	case 30:
 		res = probeAnyTLS(peer, tc, localNodeID)
+	case kcpfecMethodID:
+		res = probeKCPFEC(peer, tc, localNodeID)
+	case chameleonMethodID:
+		res = probeChameleon(peer, tc, localNodeID)
+	case pckMethodID:
+		res = probePCK(peer, tc, localNodeID)
 	default:
 		res.Success = false
 		res.ErrorReason = "Driver not implemented"
@@ -1535,6 +1232,12 @@ func pushParitySyncOverMethod(peer ServerPeer, tc TunnelConfig, latencyMS int64)
 		return pushRealityParitySync(peer, tc, latencyMS)
 	case 30:
 		return pushAnyTLSParitySync(peer, tc, latencyMS)
+	case kcpfecMethodID:
+		return pushKCPFECParitySync(peer, tc, latencyMS)
+	case chameleonMethodID:
+		return pushChameleonParitySync(peer, tc, latencyMS)
+	case pckMethodID:
+		return pushPCKParitySync(peer, tc, latencyMS)
 	case 7:
 		return pushTrojanParitySync(peer, tc, latencyMS)
 	case 27:
@@ -1547,12 +1250,8 @@ func pushParitySyncOverMethod(peer ServerPeer, tc TunnelConfig, latencyMS int64)
 		return pushSahandRawParitySync(peer, tc, latencyMS)
 	case 1:
 		return pushWSSParitySync(peer, tc, latencyMS)
-	case 23:
-		return pushHTTPUpgradeParitySync(peer, tc, latencyMS)
 	case 22:
 		return pushWSMultiplexParitySync(peer, tc, latencyMS)
-	case 21:
-		return pushTCPMultiplexParitySync(peer, tc, latencyMS)
 	case 20:
 		return pushMTLSStreamParitySync(peer, tc, latencyMS)
 	case 19:
@@ -1565,20 +1264,8 @@ func pushParitySyncOverMethod(peer ServerPeer, tc TunnelConfig, latencyMS int64)
 		return pushHTTP2ParitySync(peer, tc, latencyMS)
 	case 2:
 		return pushGRPCParitySync(peer, tc, latencyMS)
-	case 17:
-		return pushTLSOverTCPParitySync(peer, tc, latencyMS)
 	case 16:
 		return pushDNSTransportParitySync(peer, tc, latencyMS)
-	case 15:
-		return pushUDPRelayParitySync(peer, tc, latencyMS)
-	case 14:
-		return pushRawTCPParitySync(peer, tc, latencyMS)
-	case 13:
-		return pushSSHTunnelParitySync(peer, tc, latencyMS)
-	case 12:
-		return pushSOCKS5ParitySync(peer, tc, latencyMS)
-	case 11:
-		return pushReverseTCPParitySync(peer, tc, latencyMS)
 	case 10:
 		return pushNoiseStealthParitySync(peer, tc, latencyMS)
 	case 9:
@@ -1588,8 +1275,6 @@ func pushParitySyncOverMethod(peer ServerPeer, tc TunnelConfig, latencyMS int64)
 			return true
 		}
 		return pushQUICTCPFallbackParitySync(peer, tc, latencyMS)
-	case 6:
-		return pushTCPRelayParitySync(peer, tc, latencyMS)
 	}
 
 	stateMu.RLock()
@@ -1704,7 +1389,7 @@ func applySyncResponseToPeer(peerID string, resp SyncResponse) {
 	}
 	for i := range appCfg.Servers {
 		if appCfg.Servers[i].ID == peerID {
-			if appCfg.Role == "agent" && len(resp.Tunnels) == 30 && resp.ConfigVersion >= appCfg.Servers[i].ConfigVersion {
+			if appCfg.Role == "agent" && acceptSyncedTunnelCount(len(resp.Tunnels)) && resp.ConfigVersion >= appCfg.Servers[i].ConfigVersion {
 				appCfg.Servers[i].Tunnels = normalizeTunnels(resp.Tunnels)
 				appCfg.Servers[i].ConfigVersion = resp.ConfigVersion
 				go syncServerListeners(appCfg.Servers[i])
@@ -1739,6 +1424,11 @@ func sortedTunnelIndices(tunnels []TunnelConfig) []int {
 		// active method: before, discovery could pick (and the panel then showed)
 		// a disabled method because every method's server listener keeps running.
 		if !tunnels[i].Enabled || !tunnels[i].Implemented {
+			continue
+		}
+		// Experimental manual-only slots (31–33) carry their own Forwarding
+		// Ports but are never picked as the active method.
+		if isManualOnlyMethod(tunnels[i].ID) {
 			continue
 		}
 		order = append(order, i)

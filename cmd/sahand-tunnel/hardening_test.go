@@ -51,7 +51,7 @@ func TestExperimentalFlags(t *testing.T) {
 // list is unchanged and a stable method is never flagged as verified; verified
 // methods stay experimental and keep the flag through normalizeTunnels.
 func TestVerifiedFlags(t *testing.T) {
-	wantStable := map[int]bool{1: true, 2: true, 8: true, 10: true, 11: true, 20: true, 24: true}
+	wantStable := map[int]bool{1: true, 2: true, 8: true, 10: true, 20: true, 24: true} // 11 was removed 2026-12-17
 	if len(stableMethods) != len(wantStable) {
 		t.Fatalf("stable list changed: %v", stableMethods)
 	}

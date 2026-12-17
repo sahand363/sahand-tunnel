@@ -149,11 +149,11 @@ func allocateNonCollidingTunnelsForNewPeer(existing []ServerPeer, peerID, remote
 	for slot < 25 {
 		e1Base := 28000 + slot*1000
 		e2Base := 32000 + slot*1000
-		if e2Base+30 > 65000 {
+		if e2Base+len(methodCatalogue) > 65000 {
 			break
 		}
 		conflict := false
-		for id := 1; id <= 30; id++ {
+		for id := 1; id <= len(methodCatalogue); id++ {
 			if usedListenPorts[e1Base+id] || usedForwardPorts[e2Base+id] {
 				conflict = true
 				break
@@ -1319,6 +1319,11 @@ func handleTunnelsUpdate(w http.ResponseWriter, r *http.Request) {
 			}
 			if strings.TrimSpace(updated.SpeedLimitMBps) == "" {
 				updated.SpeedLimitMBps = "0"
+			}
+			if err := validateBPFields(&updated); err != nil {
+				stateMu.Unlock()
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
 			}
 			updated.Name = srv.Tunnels[i].Name
 			updated.Security = srv.Tunnels[i].Security

@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math/big"
 	"net"
 	"os"
@@ -264,37 +265,40 @@ type SpoofNativeConfig struct {
 }
 
 type TunnelConfig struct {
-	ID             int                `json:"id"`
-	Name           string             `json:"name"`
-	Security       int                `json:"security"`
-	TrafficType    string             `json:"traffic_type"`
-	Implemented    bool               `json:"implemented"`
-	Experimental   bool               `json:"experimental"`
-	Verified       bool               `json:"verified"` // passed the real two-server test (verifiedMethods); shown as VERIFIED unless STABLE
-	Enabled        bool               `json:"enabled"`
-	ListenPort     int                `json:"listen_port"`
-	ForwardPorts   string             `json:"forward_ports"`
-	SNI            string             `json:"sni,omitempty"`
-	DNSDomain      string             `json:"dns_domain,omitempty"`
-	DNSResolver    string             `json:"dns_resolver,omitempty"`
-	WSPath         string             `json:"ws_path,omitempty"`
-	CertPin        string             `json:"cert_pin,omitempty"`
-	RealityDest    string             `json:"reality_dest,omitempty"`
-	RealitySNI     string             `json:"reality_sni,omitempty"`
-	RawTransport   string             `json:"raw_transport,omitempty"`
-	GREFRP         *GREFRPConfig      `json:"gre_frp,omitempty"`
-	SpoofWG        *SpoofWGConfig     `json:"spoof_wg,omitempty"`
-	SpoofNative    *SpoofNativeConfig `json:"spoof_native,omitempty"`
-	HeartbeatSec   int                `json:"heartbeat_sec,omitempty"`
-	StreamLimit    int                `json:"stream_limit,omitempty"`
-	SpeedLimitMBps string             `json:"speed_limit_mbps"`
-	Hy2UpMbps      int                `json:"hy2_up_mbps,omitempty"`     // method 29: dialer upload Mbps (0 = unshaped)
-	Hy2DownMbps    int                `json:"hy2_down_mbps,omitempty"`   // method 29: dialer download Mbps (0 = unshaped)
-	Hy2Obfs        string             `json:"hy2_obfs,omitempty"`        // method 29: "salamander" (default) | "none"
-	Hy2PortHop     string             `json:"hy2_port_hop,omitempty"`    // method 29: optional hop ports, e.g. "28100-28200"
-	AnyTLSPadding  string             `json:"anytls_padding,omitempty"`  // method 30 padding scheme (AnyTLS syntax)
-	TrojanFallback string             `json:"trojan_fallback,omitempty"` // method 07: optional fallback web server host:port (empty = built-in nginx-style page)
-	LastDiscovery  MethodResult       `json:"last_discovery"`
+	ID              int                `json:"id"`
+	Name            string             `json:"name"`
+	Security        int                `json:"security"`
+	TrafficType     string             `json:"traffic_type"`
+	Implemented     bool               `json:"implemented"`
+	Experimental    bool               `json:"experimental"`
+	Verified        bool               `json:"verified"` // passed the real two-server test (verifiedMethods); shown as VERIFIED unless STABLE
+	Enabled         bool               `json:"enabled"`
+	ListenPort      int                `json:"listen_port"`
+	ForwardPorts    string             `json:"forward_ports"`
+	SNI             string             `json:"sni,omitempty"`
+	DNSDomain       string             `json:"dns_domain,omitempty"`
+	DNSResolver     string             `json:"dns_resolver,omitempty"`
+	WSPath          string             `json:"ws_path,omitempty"`
+	CertPin         string             `json:"cert_pin,omitempty"`
+	RealityDest     string             `json:"reality_dest,omitempty"`
+	RealitySNI      string             `json:"reality_sni,omitempty"`
+	RawTransport    string             `json:"raw_transport,omitempty"`
+	GREFRP          *GREFRPConfig      `json:"gre_frp,omitempty"`
+	SpoofWG         *SpoofWGConfig     `json:"spoof_wg,omitempty"`
+	SpoofNative     *SpoofNativeConfig `json:"spoof_native,omitempty"`
+	HeartbeatSec    int                `json:"heartbeat_sec,omitempty"`
+	StreamLimit     int                `json:"stream_limit,omitempty"`
+	SpeedLimitMBps  string             `json:"speed_limit_mbps"`
+	Hy2UpMbps       int                `json:"hy2_up_mbps,omitempty"`      // method 29: dialer upload Mbps (0 = unshaped)
+	Hy2DownMbps     int                `json:"hy2_down_mbps,omitempty"`    // method 29: dialer download Mbps (0 = unshaped)
+	Hy2Obfs         string             `json:"hy2_obfs,omitempty"`         // method 29: "salamander" (default) | "none"
+	Hy2PortHop      string             `json:"hy2_port_hop,omitempty"`     // method 29: optional hop ports, e.g. "28100-28200"
+	AnyTLSPadding   string             `json:"anytls_padding,omitempty"`   // method 30 padding scheme (AnyTLS syntax)
+	TrojanFallback  string             `json:"trojan_fallback,omitempty"`  // method 07: optional fallback web server host:port (empty = built-in nginx-style page)
+	KCPFEC          string             `json:"kcp_fec,omitempty"`          // methods 31/33: Reed-Solomon FEC ratio "data:parity" (default 10:3, always on)
+	ChameleonCovers string             `json:"chameleon_covers,omitempty"` // method 32: comma list of covers (ndjson, ascii6, noise)
+	PCKFlags        string             `json:"pck_flags,omitempty"`        // method 33: TCP flag pattern of the segments (PA, A, PA,A, PA,A,PA,PAU)
+	LastDiscovery   MethodResult       `json:"last_discovery"`
 
 	// Method 05 (ShadowTLS v3): real TLS 1.3 handshake server, host:443.
 	ShadowTLSHandshake string `json:"shadowtls_handshake,omitempty"`
@@ -421,12 +425,46 @@ var stableMethods = map[int]bool{
 	2:  true, // gRPC
 	8:  true, // QUIC
 	10: true, // Noise TCP Stealth
-	11: true, // Reverse TCP
 	20: true, // mTLS Stream
 	24: true, // SAHAND-RAW
 }
 
 func isExperimentalMethod(id int) bool { return !stableMethods[id] }
+
+// manualOnlyMethods are never chosen by automatic method selection, rotation
+// or "Next method" (sortedTunnelIndices), even when their Traffic Tunnel is
+// enabled: they still carry the traffic of their own Forwarding Ports. Slots
+// 31–33 (BackPack-style transports, added 2026-12) stay here until they have
+// been tested on a real server pair.
+var manualOnlyMethods = map[int]bool{
+	31: true, // UDP + KCP + FEC
+	32: true, // Chameleon
+	33: true, // TCP + PCK
+}
+
+func isManualOnlyMethod(id int) bool { return manualOnlyMethods[id] }
+
+// removedMethods are slot IDs whose transports were removed (2026-12-17).
+// Entries for them in an old config.json (or in a tunnel list synced by an
+// older Master) are skipped with a log warning by normalizeTunnels; the IDs
+// are reserved and never reused.
+var removedMethods = map[int]string{
+	4:  "HTTP CONNECT",
+	6:  "TCP Relay (unencrypted)",
+	11: "Reverse TCP (unencrypted)",
+	12: "SOCKS5 (unencrypted)",
+	13: "SSH Tunnel",
+	14: "Raw TCP (unencrypted)",
+	15: "UDP Relay",
+	17: "TLS over TCP",
+	21: "TCP Multiplex (unencrypted)",
+	23: "HTTP Upgrade",
+}
+
+// tokenPortSlots is the fixed number of listen ports in a pairing token
+// (the canonical signed layout requires exactly 30). Port i belongs to method
+// ID i+1; removed and newer (>30) slots are not taken from the token.
+const tokenPortSlots = 30
 
 // verifiedMethods passed a real two-server test (2026-12-02, Master in France,
 // Agent in Finland, both outside Iran): the method connected, a 50 MB file went
@@ -440,31 +478,22 @@ var verifiedMethods = map[int]bool{
 	1:  true, // WSS
 	2:  true, // gRPC
 	3:  true, // HTTP/2
-	4:  true, // HTTP CONNECT
 	5:  true, // ShadowTLS v3
-	6:  true, // TCP Relay (unencrypted)
 	7:  true, // Trojan (TLS + fallback)
 	8:  true, // QUIC
 	9:  true, // Rathole-style Reverse (Noise NK)
 	10: true, // Noise TCP Stealth
-	11: true, // Reverse TCP (unencrypted)
-	12: true, // SOCKS5 (unencrypted)
-	13: true, // SSH Tunnel
-	14: true, // Raw TCP (unencrypted)
-	15: true, // UDP Relay
-	17: true, // TLS over TCP
 	18: true, // HTTP Long Polling
 	19: true, // WebTransport
 	20: true, // mTLS Stream
-	21: true, // TCP Multiplex (unencrypted)
 	22: true, // WebSocket Multiplex
-	23: true, // HTTP Upgrade
 	// 24 SAHAND-RAW is not listed: 3 truncated transfers in the last minutes of
 	// the 1-hour run (it recovered afterwards). It stays STABLE regardless.
 	25: true, // GRE + TLS Carrier
 	28: true, // REALITY
 	29: true, // Hysteria2-style QUIC
 	30: true, // AnyTLS-style (padded TLS)
+	// 31–33 (BackPack-style, 2026-12) have not been through the two-server test.
 }
 
 func isVerifiedMethod(id int) bool { return verifiedMethods[id] && !stableMethods[id] }
@@ -474,39 +503,30 @@ func isVerifiedMethod(id int) bool { return verifiedMethods[id] && !stableMethod
 //     real TLS 1.3 site (shadowtls_handshake), authenticated with HMACs.
 //   - 07 is a Trojan transport (trojan-gfw wire format, TLS 1.3, fallback to
 //     a web page or trojan_fallback); it replaced the old "TLS Stream" driver.
-//   - "(unencrypted)" methods (06, 11, 12, 14, 21) carry payload without their
-//     own encryption and are NOT suitable for cross-border use on their own.
+//   - 04, 06, 11, 12, 13, 14, 15, 17, 21 and 23 were removed on 2026-12-17
+//     (removedMethods); their IDs stay reserved and are never reused.
 //   - 16 is a real dnstt-style DNS tunnel (KCP+smux over TXT queries through a
 //     recursive resolver). It is slow, so it is a last resort: excluded from
 //     automatic selection unless the operator enables it (isDNSLastResort).
 //   - 25 runs its own GRE + TLS carrier; no FRP binary is downloaded or run
 //     (the frp_* config fields are kept only for config compatibility).
 //
-// Method IDs 1–27 are stable (config compatibility) and must not be renumbered.
+// Method IDs are stable (config compatibility) and must never be renumbered
+// or reused; the catalogue has gaps where methods were removed.
 var methodCatalogue = []MethodCatalogueItem{
 	{1, "WSS", 95, "tcp", true, 28001, []string{"listen_port", "forward_ports", "sni", "ws_path", "speed_limit_mbps"}},
 	{2, "gRPC", 95, "tcp", true, 28002, []string{"listen_port", "forward_ports", "sni", "cert_pin", "stream_limit", "speed_limit_mbps"}},
 	{3, "HTTP/2", 90, "tcp", true, 28003, []string{"listen_port", "forward_ports", "sni", "heartbeat_sec", "speed_limit_mbps"}},
-	{4, "HTTP CONNECT", 76, "tcp", true, 28004, []string{"listen_port", "forward_ports", "sni", "speed_limit_mbps"}},
 	{5, "ShadowTLS v3", 88, "tcp", true, 28005, []string{"listen_port", "forward_ports", "sni", "shadowtls_handshake", "speed_limit_mbps"}},
-	{6, "TCP Relay (unencrypted)", 45, "tcp", true, 28006, []string{"listen_port", "forward_ports", "speed_limit_mbps"}},
 	{7, "Trojan (TLS + fallback)", 88, "tcp", true, 28007, []string{"listen_port", "forward_ports", "sni", "cert_pin", "trojan_fallback", "speed_limit_mbps"}},
 	{8, "QUIC", 92, "tcp+udp", true, 28008, []string{"listen_port", "forward_ports", "sni", "cert_pin", "heartbeat_sec", "stream_limit", "speed_limit_mbps"}},
 	{9, "Rathole-style Reverse (Noise NK)", 94, "tcp+udp", true, 28009, []string{"listen_port", "forward_ports", "heartbeat_sec", "speed_limit_mbps"}},
 	{10, "Noise TCP Stealth", 97, "tcp+udp", true, 28010, []string{"listen_port", "forward_ports", "heartbeat_sec", "speed_limit_mbps"}},
-	{11, "Reverse TCP (unencrypted)", 50, "tcp", true, 28011, []string{"listen_port", "forward_ports", "heartbeat_sec", "speed_limit_mbps"}},
-	{12, "SOCKS5 (unencrypted)", 60, "tcp+udp", true, 28012, []string{"listen_port", "forward_ports", "speed_limit_mbps"}},
-	{13, "SSH Tunnel", 86, "tcp", true, 28013, []string{"listen_port", "forward_ports", "heartbeat_sec", "speed_limit_mbps"}},
-	{14, "Raw TCP (unencrypted)", 35, "tcp", true, 28014, []string{"listen_port", "forward_ports", "speed_limit_mbps"}},
-	{15, "UDP Relay", 40, "udp", true, 28015, []string{"listen_port", "forward_ports", "speed_limit_mbps"}},
 	{16, "DNS Tunnel (dnstt-style, slow)", 70, "tcp", true, 28016, []string{"listen_port", "forward_ports", "dns_domain", "dns_resolver", "speed_limit_mbps"}},
-	{17, "TLS over TCP", 84, "tcp", true, 28017, []string{"listen_port", "forward_ports", "sni", "speed_limit_mbps"}},
 	{18, "HTTP Long Polling", 72, "tcp", true, 28018, []string{"listen_port", "forward_ports", "sni", "ws_path", "speed_limit_mbps"}},
 	{19, "WebTransport", 93, "tcp+udp", true, 28019, []string{"listen_port", "forward_ports", "sni", "ws_path", "speed_limit_mbps"}},
 	{20, "mTLS Stream", 99, "tcp", true, 28020, []string{"listen_port", "forward_ports", "sni", "cert_pin", "speed_limit_mbps"}},
-	{21, "TCP Multiplex (unencrypted)", 68, "tcp", true, 28021, []string{"listen_port", "forward_ports", "stream_limit", "speed_limit_mbps"}},
 	{22, "WebSocket Multiplex", 89, "tcp", true, 28022, []string{"listen_port", "forward_ports", "sni", "ws_path", "stream_limit", "speed_limit_mbps"}},
-	{23, "HTTP Upgrade", 74, "tcp", true, 28023, []string{"listen_port", "forward_ports", "sni", "ws_path", "speed_limit_mbps"}},
 	{24, "SAHAND-RAW", 96, "tcp+udp", true, 28024, []string{"listen_port", "forward_ports", "raw_transport", "heartbeat_sec", "stream_limit", "speed_limit_mbps"}},
 	{25, "GRE + TLS Carrier", 91, "tcp+udp", true, 28025, []string{"listen_port", "forward_ports", "gre_frp", "heartbeat_sec", "stream_limit", "speed_limit_mbps"}},
 	{26, "Spoof + WireGuard", 94, "tcp+udp", true, 28026, []string{"listen_port", "forward_ports", "spoof_wg", "heartbeat_sec", "stream_limit", "speed_limit_mbps"}},
@@ -514,6 +534,12 @@ var methodCatalogue = []MethodCatalogueItem{
 	{28, "REALITY", 91, "tcp", true, 28028, []string{"listen_port", "forward_ports", "reality_dest", "reality_sni", "speed_limit_mbps"}},
 	{29, "Hysteria2-style QUIC", 90, "tcp", true, 28029, []string{"listen_port", "forward_ports", "sni", "cert_pin", "hy2_up_mbps", "hy2_down_mbps", "hy2_obfs", "hy2_port_hop", "speed_limit_mbps"}},
 	{30, "AnyTLS-style (padded TLS)", 88, "tcp", true, 28030, []string{"listen_port", "forward_ports", "sni", "cert_pin", "anytls_padding", "speed_limit_mbps"}},
+	// 31–33: BackPack-style transports (clean-room). Experimental, off by
+	// default and manual-only (manualOnlyMethods). 31 listens on UDP, 32 on
+	// TCP, 33 sends/receives TCP-looking segments through raw sockets (Linux, root).
+	{31, "UDP + KCP + FEC", 87, "tcp", true, 28031, []string{"listen_port", "forward_ports", "kcp_fec", "stream_limit", "speed_limit_mbps"}},
+	{32, "Chameleon (rotating covers)", 89, "tcp", true, 28032, []string{"listen_port", "forward_ports", "sni", "chameleon_covers", "stream_limit", "speed_limit_mbps"}},
+	{33, "TCP + PCK (raw segments)", 88, "tcp", true, 28033, []string{"listen_port", "forward_ports", "kcp_fec", "pck_flags", "stream_limit", "speed_limit_mbps"}},
 }
 
 var (
@@ -1050,6 +1076,12 @@ func defaultTunnelsForServer() []TunnelConfig {
 				tc.SpeedLimitMBps = "0"
 			case "anytls_padding":
 				tc.AnyTLSPadding = anytlsDefaultPaddingScheme
+			case "kcp_fec":
+				tc.KCPFEC = kcpfecDefaultFEC
+			case "chameleon_covers":
+				tc.ChameleonCovers = chameleonDefaultCovers
+			case "pck_flags":
+				tc.PCKFlags = pckDefaultFlags
 			}
 		}
 		list = append(list, tc)
@@ -1060,7 +1092,19 @@ func defaultTunnelsForServer() []TunnelConfig {
 func normalizeTunnels(existing []TunnelConfig) []TunnelConfig {
 	defaults := defaultTunnelsForServer()
 	byID := make(map[int]TunnelConfig, len(existing))
+	known := make(map[int]bool, len(defaults))
+	for _, d := range defaults {
+		known[d.ID] = true
+	}
 	for _, t := range existing {
+		if !known[t.ID] {
+			if name, ok := removedMethods[t.ID]; ok {
+				warnRemovedMethodOnce(t.ID, fmt.Sprintf("config: method %02d (%s) was removed in this version; its saved settings are ignored", t.ID, name))
+			} else {
+				warnRemovedMethodOnce(t.ID, fmt.Sprintf("config: unknown method ID %d ignored", t.ID))
+			}
+			continue
+		}
 		byID[t.ID] = t
 	}
 	out := make([]TunnelConfig, 0, len(defaults))
@@ -1142,6 +1186,27 @@ func normalizeTunnels(existing []TunnelConfig) []TunnelConfig {
 			}
 			if def.AnyTLSPadding != "" && strings.TrimSpace(cur.AnyTLSPadding) == "" {
 				cur.AnyTLSPadding = def.AnyTLSPadding
+			}
+			if def.KCPFEC != "" {
+				if _, _, err := parseKCPFEC(cur.KCPFEC); err != nil {
+					cur.KCPFEC = def.KCPFEC
+				}
+			} else {
+				cur.KCPFEC = ""
+			}
+			if def.ChameleonCovers != "" {
+				if _, err := parseChameleonCovers(cur.ChameleonCovers); err != nil {
+					cur.ChameleonCovers = def.ChameleonCovers
+				}
+			} else {
+				cur.ChameleonCovers = ""
+			}
+			if def.PCKFlags != "" {
+				if _, err := parsePCKFlags(cur.PCKFlags); err != nil {
+					cur.PCKFlags = def.PCKFlags
+				}
+			} else {
+				cur.PCKFlags = ""
 			}
 			if def.ID == trojanMethodID {
 				cur.TrojanFallback = strings.TrimSpace(cur.TrojanFallback)
@@ -1515,10 +1580,18 @@ func generatePeerToken(cfg Config, peer ServerPeer) (string, error) {
 		return "", err
 	}
 
-	ports := make([]int, 0, 30)
+	// The token keeps its fixed 30-port layout, indexed by method ID
+	// (ports[id-1]); removed slots carry their historical default port.
+	// Slots above 30 get their ports from the first config sync.
+	ports := make([]int, tokenPortSlots)
+	for i := range ports {
+		ports[i] = 28001 + i
+	}
 	tunnels := normalizeTunnels(peer.Tunnels)
 	for _, t := range tunnels {
-		ports = append(ports, t.ListenPort)
+		if t.ID >= 1 && t.ID <= tokenPortSlots {
+			ports[t.ID-1] = t.ListenPort
+		}
 	}
 
 	peerSecretHex := strings.ToLower(strings.TrimSpace(peer.PeerSecret))
@@ -1678,9 +1751,19 @@ func VerifyAndEstablishInitialTrust(cfg *Config, masterIP, rawToken, expectedFin
 
 	tunnels := defaultTunnelsForServer()
 	cidr, mIP, aIP := deriveDefaultSlash30ForPeer(tp.AID)
+	// Token ports are indexed by method ID (ports[id-1]). Slots above 30 are
+	// placed on the same base as the token's method 01 port (28000+id for the
+	// first peer, 29000+id for the second, ...) until the first config sync.
+	tokenBase := 0
+	if len(tp.Ports) > 0 && tp.Ports[0] >= 1025 && (tp.Ports[0]-1)%1000 == 0 {
+		tokenBase = tp.Ports[0] - 1
+	}
 	for i := range tunnels {
-		if i < len(tp.Ports) && tp.Ports[i] >= 1024 && tp.Ports[i] <= 65535 {
-			tunnels[i].ListenPort = tp.Ports[i]
+		id := tunnels[i].ID
+		if id >= 1 && id <= len(tp.Ports) && tp.Ports[id-1] >= 1024 && tp.Ports[id-1] <= 65535 {
+			tunnels[i].ListenPort = tp.Ports[id-1]
+		} else if id > len(tp.Ports) && tokenBase > 0 && tokenBase+id <= 65535 {
+			tunnels[i].ListenPort = tokenBase + id
 		}
 		if tunnels[i].ID == 25 && tunnels[i].GREFRP != nil {
 			tunnels[i].GREFRP.PrivateSubnetCIDR = cidr
@@ -1812,4 +1895,29 @@ func derivePeerSubKey(cfg Config, peer ServerPeer, domainLabel string) ([]byte, 
 		return nil, err
 	}
 	return subKey, nil
+}
+
+// acceptSyncedTunnelCount reports whether an Agent should apply a tunnel
+// list received from its Master. Since slots were removed and added, lists
+// of any plausible size are accepted (an older Master still sends 30
+// entries, including removed slots); normalizeTunnels maps them onto this
+// build's catalogue.
+func acceptSyncedTunnelCount(n int) bool {
+	return n >= 1 && n <= 64
+}
+
+var (
+	removedWarnMu   sync.Mutex
+	removedWarnSeen = map[int]bool{}
+)
+
+// warnRemovedMethodOnce logs a skipped config entry once per method ID.
+func warnRemovedMethodOnce(id int, msg string) {
+	removedWarnMu.Lock()
+	seen := removedWarnSeen[id]
+	removedWarnSeen[id] = true
+	removedWarnMu.Unlock()
+	if !seen {
+		log.Print(msg)
+	}
 }

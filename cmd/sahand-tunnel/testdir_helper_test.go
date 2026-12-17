@@ -49,3 +49,15 @@ func testTempDir(t *testing.T) string {
 	})
 	return dir
 }
+
+// testSetTunnelByID replaces the tunnel with tc.ID in srv (tunnel lists are
+// no longer indexed by ID-1 since slots were removed on 2026-12-17).
+func testSetTunnelByID(srv *ServerPeer, tc TunnelConfig) {
+	for i := range srv.Tunnels {
+		if srv.Tunnels[i].ID == tc.ID {
+			srv.Tunnels[i] = tc
+			return
+		}
+	}
+	panic("testSetTunnelByID: method not in tunnel list")
+}

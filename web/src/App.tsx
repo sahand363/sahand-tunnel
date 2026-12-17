@@ -224,6 +224,9 @@ type TunnelConfig = {
   shadowtls_handshake?: string;
   raw_transport?: string;
   anytls_padding?: string;
+  kcp_fec?: string;
+  chameleon_covers?: string;
+  pck_flags?: string;
   trojan_fallback?: string;
   gre_frp?: GREFRPConfig;
   spoof_wg?: SpoofWGConfig;
@@ -281,6 +284,30 @@ function formatBytes(bytes: number): string {
   }
   return `${val.toFixed(val >= 10 || idx === 0 ? 0 : 1)} ${units[idx]}`;
 }
+
+// Method slots that exist in this build. IDs are never renumbered: 04, 06,
+// 11, 12, 13, 14, 15, 17, 21 and 23 were removed (2026-12-17) and stay unused.
+const METHOD_IDS = [1, 2, 3, 5, 7, 8, 9, 10, 16, 18, 19, 20, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33];
+const MAX_METHOD_ID = 33;
+
+// Experimental BackPack-style slots: never picked by automatic selection,
+// they only carry their own Forwarding Ports.
+const MANUAL_ONLY_IDS = new Set([31, 32, 33]);
+
+const BP_METHOD_INFO: Record<number, { en: string; fa: string }> = {
+  31: {
+    en: "UDP + KCP + FEC: reliable low-latency transport over UDP. Always-on Reed-Solomon FEC (data:parity, both ends use the synced value), KCP nodelay / 10 ms / no congestion window. Datagrams are encrypted with a key derived from the pairing secret; open the listen port as UDP. Experimental, not used by automatic selection.",
+    fa: "UDP + KCP + FEC: انتقال مطمئن و کم‌تأخیر روی UDP با تصحیح خطای Reed-Solomon همیشه‌روشن (نسبت داده:پریتی). دیتاگرام‌ها با کلید مشتق از رمز جفت‌سازی رمز می‌شوند؛ پورت را روی UDP باز کنید. آزمایشی است و در انتخاب خودکار شرکت نمی‌کند.",
+  },
+  32: {
+    en: "Chameleon: every connection picks a random cover (ndjson = HTTP/1.1 chunked log upload with Bearer HMAC, ascii6 = printable 6-bit text, noise = random-looking stream), never the same cover twice in a row, all on one TCP port. Encrypted inside with Sahand's Noise primitives; pooled connections rotate every 2–30 min without cutting streams. Experimental, not used by automatic selection.",
+    fa: "Chameleon: هر اتصال یک پوشش تصادفی انتخاب می‌کند (ndjson = آپلود لاگ HTTP/1.1 با Bearer، ascii6 = متن ۶ بیتی قابل‌چاپ، noise = جریان شبه‌تصادفی) و هیچ‌وقت دو بار پشت‌سرهم یک پوشش تکرار نمی‌شود؛ همه روی یک پورت TCP. اتصال‌ها هر ۲ تا ۳۰ دقیقه بدون قطع جریان‌ها عوض می‌شوند. آزمایشی است و در انتخاب خودکار شرکت نمی‌کند.",
+  },
+  33: {
+    en: "TCP + PCK: TCP-looking segments built in userspace (AF_PACKET receive, raw IP send), no kernel TCP state and no forged addresses, KCP + FEC underneath. Linux + root only; installs iptables rules (RST drop + NOTRACK, tag sahand-pck-<port>) while running. Experimental, not tested on real servers yet, not used by automatic selection.",
+    fa: "TCP + PCK: سگمنت‌های شبیه TCP در فضای کاربر ساخته می‌شوند (دریافت با AF_PACKET، ارسال با سوکت خام)، بدون وضعیت TCP در کرنل و بدون جعل آدرس، با KCP + FEC در زیر. فقط لینوکس و root؛ هنگام اجرا قوانین iptables (حذف RST و NOTRACK) نصب می‌شود. آزمایشی است، هنوز روی سرور واقعی تست نشده و در انتخاب خودکار شرکت نمی‌کند.",
+  },
+};
 
 // Maturity, lowest to highest: EXPERIMENTAL → VERIFIED (passed the real
 // two-server test outside Iran) → STABLE (validated from inside Iran).
@@ -592,7 +619,7 @@ export default function App() {
     setEngine1BasePort(start);
     setPortDrafts((prev) => {
       const next: PortDraftMap = { ...prev };
-      for (let id = 1; id <= 30; id++) {
+      for (const id of METHOD_IDS) {
         next[id] = {
           listen_port: start + id - 1,
           forward_ports: next[id]?.forward_ports || String(32000 + id),
@@ -607,7 +634,7 @@ export default function App() {
     setEngine2BasePort(start);
     setPortDrafts((prev) => {
       const next: PortDraftMap = { ...prev };
-      for (let id = 1; id <= 30; id++) {
+      for (const id of METHOD_IDS) {
         next[id] = {
           listen_port: next[id]?.listen_port || 28000 + id,
           forward_ports: String(start + id - 1),
@@ -1339,7 +1366,7 @@ export default function App() {
                   color: modalTheme.textMuted,
                 }}
               >
-                Add or select a server first to configure its 30 method ports.
+                Add or select a server first to configure its method ports.
               </div>
             ) : (
               <>
@@ -1432,7 +1459,7 @@ export default function App() {
                           className="next-method-btn"
                           onClick={() => applyEngine1BaseRange(engine1BasePort)}
                         >
-                          Fill E1 ({engine1BasePort}–{engine1BasePort + 29})
+                          Fill E1 ({engine1BasePort}–{engine1BasePort + MAX_METHOD_ID - 1})
                         </button>
                       </div>
 
@@ -1463,7 +1490,7 @@ export default function App() {
                           className="next-method-btn"
                           onClick={() => applyEngine2BaseRange(engine2BasePort)}
                         >
-                          Fill E2 ({engine2BasePort}–{engine2BasePort + 29})
+                          Fill E2 ({engine2BasePort}–{engine2BasePort + MAX_METHOD_ID - 1})
                         </button>
                       </div>
                     </div>
@@ -2055,7 +2082,7 @@ export default function App() {
                 <div className="empty-icon">
                   <Shield size={23} />
                 </div>
-                <p>Add or connect a server in the Servers tab to view its 30 tunnel methods</p>
+                <p>Add or connect a server in the Servers tab to view its tunnel methods</p>
               </div>
             ) : (
               <>
@@ -2223,6 +2250,12 @@ export default function App() {
                             <span className={`sec-badge ${maturityClass(tunnel.experimental, tunnel.implemented, tunnel.verified)}`}>
                               {maturityLabel(tunnel.experimental, tunnel.implemented, tunnel.verified)}
                             </span>
+
+                            {MANUAL_ONLY_IDS.has(tunnel.id) && (
+                              <span className="proto-badge" title="Not used by automatic method selection / rotation">
+                                MANUAL ONLY
+                              </span>
+                            )}
 
                             {tunnel.id === 25 && tunnel.gre_frp?.diagnostics?.active_path && (
                               <span className="proto-badge">
@@ -2554,6 +2587,80 @@ export default function App() {
                                         })
                                       }
                                     />
+                                  </div>
+                                )}
+
+                                {BP_METHOD_INFO[tunnel.id] && (
+                                  <div className="form-field">
+                                    <label>ABOUT THIS METHOD</label>
+                                    <p style={{ fontSize: 12, lineHeight: 1.6, margin: "4px 0", opacity: 0.85 }}>
+                                      {BP_METHOD_INFO[tunnel.id].en}
+                                    </p>
+                                    <p dir="rtl" lang="fa" style={{ fontSize: 12, lineHeight: 1.8, margin: "4px 0", opacity: 0.85 }}>
+                                      {BP_METHOD_INFO[tunnel.id].fa}
+                                    </p>
+                                  </div>
+                                )}
+
+                                {(tunnel.id === 31 || tunnel.id === 33) && (
+                                  <div className="form-field">
+                                    <label htmlFor={`kcpfec-${tunnel.id}`}>
+                                      FEC RATIO (DATA:PARITY, ALWAYS ON)
+                                    </label>
+                                    <input
+                                      id={`kcpfec-${tunnel.id}`}
+                                      disabled={role === "agent"}
+                                      placeholder="10:3"
+                                      value={draft.kcp_fec ?? "10:3"}
+                                      onChange={(e) =>
+                                        updateDraftTunnel(selectedServer.id, {
+                                          ...draft,
+                                          kcp_fec: e.target.value,
+                                        })
+                                      }
+                                    />
+                                  </div>
+                                )}
+
+                                {tunnel.id === 32 && (
+                                  <div className="form-field">
+                                    <label htmlFor={`chamcov-${tunnel.id}`}>
+                                      CHAMELEON COVERS (ndjson, ascii6, noise)
+                                    </label>
+                                    <input
+                                      id={`chamcov-${tunnel.id}`}
+                                      disabled={role === "agent"}
+                                      placeholder="ndjson,ascii6,noise"
+                                      value={draft.chameleon_covers ?? "ndjson,ascii6,noise"}
+                                      onChange={(e) =>
+                                        updateDraftTunnel(selectedServer.id, {
+                                          ...draft,
+                                          chameleon_covers: e.target.value,
+                                        })
+                                      }
+                                    />
+                                  </div>
+                                )}
+
+                                {tunnel.id === 33 && (
+                                  <div className="form-field">
+                                    <label htmlFor={`pckflags-${tunnel.id}`}>TCP FLAG PATTERN</label>
+                                    <select
+                                      id={`pckflags-${tunnel.id}`}
+                                      disabled={role === "agent"}
+                                      value={draft.pck_flags || "PA"}
+                                      onChange={(e) =>
+                                        updateDraftTunnel(selectedServer.id, {
+                                          ...draft,
+                                          pck_flags: e.target.value,
+                                        })
+                                      }
+                                    >
+                                      <option value="PA">PA (push + ack, default)</option>
+                                      <option value="A">A (ack only)</option>
+                                      <option value="PA,A">PA,A (alternating)</option>
+                                      <option value="PA,A,PA,PAU">PA,A,PA,PAU (varied)</option>
+                                    </select>
                                   </div>
                                 )}
 

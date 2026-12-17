@@ -264,7 +264,7 @@ func TestPart3ReplayProtectionAndRateLimiting(t *testing.T) {
 
 	stateMu.Lock()
 	appCfg.Servers[0].AgentNoiseStaticPublicKey = appCfg.AgentNoiseStaticPublicKey
-	appCfg.Servers[0].Tunnels[9] = tc
+	testSetTunnelByID(&appCfg.Servers[0], tc)
 	peer = appCfg.Servers[0]
 	cfgSnap := appCfg
 	stateMu.Unlock()

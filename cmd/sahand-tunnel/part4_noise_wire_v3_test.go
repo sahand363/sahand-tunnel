@@ -269,7 +269,7 @@ func TestPart4NoiseServerSilentOnActiveProbe(t *testing.T) {
 	tc.ListenPort = allocateFreeTCPPort(t)
 	tc.Enabled = true
 	stateMu.Lock()
-	appCfg.Servers[0].Tunnels[9] = tc
+	testSetTunnelByID(&appCfg.Servers[0], tc)
 	peer = appCfg.Servers[0]
 	stateMu.Unlock()
 
