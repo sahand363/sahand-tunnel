@@ -1,6 +1,8 @@
 package main
 
-// Shared stream multiplexer for method 21 (TCP Multiplex, raw TCP carrier,
+// Stream multiplexer of method 22 (WebSocket Multiplex). Method 21 (TCP
+// Multiplex), which also used it, was removed on 2026-12-17. Original note:
+// shared stream multiplexer for method 21 (TCP Multiplex, raw TCP carrier,
 // unencrypted) and method 22 (WebSocket Multiplex, RFC 6455 over TLS).
 //
 // Both carriers authenticate the whole connection first (21: server nonce +

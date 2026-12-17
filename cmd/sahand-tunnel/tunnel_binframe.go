@@ -1,5 +1,6 @@
 package main
 
+// (Since 2026-12-17 only the TCP fallback of 08 uses this; method 06 was removed.)
 // Binary request framing on the shared tunnel listener for method 06 (TCP
 // Relay, plain TCP) and the TLS-over-TCP fallback of method 08 (QUIC). It
 // replaces the old HTTP-like text request/status lines (RELAY / QUIC verbs

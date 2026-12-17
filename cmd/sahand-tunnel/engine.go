@@ -1,12 +1,9 @@
 package main
 
 import (
-	"bufio"
 	"crypto/sha256"
 	"crypto/tls"
-	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1277,105 +1274,9 @@ func pushParitySyncOverMethod(peer ServerPeer, tc TunnelConfig, latencyMS int64)
 		return pushQUICTCPFallbackParitySync(peer, tc, latencyMS)
 	}
 
-	stateMu.RLock()
-	senderID := appCfg.NodeID
-	role := appCfg.Role
-	certPin := appCfg.CertPin
-	mSignPub := appCfg.MasterSigningPublicKey
-	mNoisePub := appCfg.MasterNoiseStaticPublicKey
-	aSignPub := appCfg.AgentSigningPublicKey
-	aNoisePub := appCfg.AgentNoiseStaticPublicKey
-	stateMu.RUnlock()
-
-	targetAddr := net.JoinHostPort(peer.IP, strconv.Itoa(tc.ListenPort))
-	rawConn, err := net.DialTimeout("tcp", targetAddr, 4*time.Second)
-	if err != nil {
-		return false
-	}
-	defer rawConn.Close()
-	_ = rawConn.SetDeadline(time.Now().Add(6 * time.Second))
-
-	sni := strings.TrimSpace(tc.SNI)
-	if sni == "" {
-		sni = "www.speedtest.net"
-	}
-
-	var conn net.Conn = rawConn
-	{ // generic sync path: only method 04 (TLS) gets here
-		tlsConn := tls.Client(rawConn, &tls.Config{
-			ServerName:         sni,
-			InsecureSkipVerify: true, // self-signed carrier cert; authenticity enforced by pin below
-			MinVersion:         tls.VersionTLS12,
-			VerifyConnection:   pinVerifyConnection(peerPin(peer, tc)),
-		})
-		if err := tlsConn.Handshake(); err != nil {
-			return false
-		}
-		defer tlsConn.Close()
-		conn = tlsConn
-	}
-
-	padLen := 32 + randomIntN(128)
-	padHex, _ := randomHex(padLen)
-
-	pkt := SyncPacket{
-		Type:                       "parity_sync",
-		SenderID:                   senderID,
-		PeerID:                     peer.ID,
-		MethodID:                   tc.ID,
-		Port:                       tc.ListenPort,
-		LatencyMS:                  latencyMS,
-		ConfigVersion:              peer.ConfigVersion,
-		CertPin:                    certPin,
-		MasterSigningPublicKey:     mSignPub,
-		MasterNoiseStaticPublicKey: mNoisePub,
-		AgentSigningPublicKey:      aSignPub,
-		AgentNoiseStaticPublicKey:  aNoisePub,
-		Padding:                    padHex,
-	}
-	if role == "master" {
-		now := time.Now()
-		zName, zOff := now.Zone()
-		pkt.MasterUnix = now.Unix()
-		pkt.MasterTZName = zName
-		pkt.MasterTZOff = zOff
-		pkt.Tunnels = peer.Tunnels
-	}
-	rawPkt, _ := json.Marshal(pkt)
-	b64 := base64.StdEncoding.EncodeToString(rawPkt)
-
-	authLine, err := tunnelAuthHeaderLine(peer, tunnelSyncPurpose(b64))
-	if err != nil {
-		return false
-	}
-	req := fmt.Sprintf("GET / HTTP/1.1\r\nHost: %s\r\n%sX-Sahand-Time: %s\r\nX-Sahand-Sync: %s\r\n\r\n",
-		sni, authLine, buildMasterTimeHeader(), b64)
-	if _, err := conn.Write([]byte(req)); err != nil {
-		return false
-	}
-
-	br := bufio.NewReader(conn)
-	status, err := br.ReadString('\n')
-	if err != nil || !strings.Contains(status, "200") {
-		return false
-	}
-	for {
-		line, err := br.ReadString('\n')
-		if err != nil || line == "\r\n" || line == "\n" {
-			break
-		}
-	}
-	body, err := io.ReadAll(br)
-	if err != nil {
-		return false
-	}
-	var resp SyncResponse
-	if json.Unmarshal(body, &resp) != nil || !resp.OK {
-		return false
-	}
-
-	applySyncResponseToPeer(peer.ID, resp)
-	return true
+	// Every method in the catalogue has its own sync path above; the old
+	// generic HTTP text sync (only used by the removed method 04) is gone.
+	return false
 }
 
 func applySyncResponseToPeer(peerID string, resp SyncResponse) {
