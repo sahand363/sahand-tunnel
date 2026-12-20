@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -284,6 +285,42 @@ func TestKCPFECRepairsPacketLoss(t *testing.T) {
 	}
 	if recovered == 0 {
 		t.Fatal("FEC repaired no packet under 8% loss")
+	}
+}
+
+// erroringPacketConn makes a fraction of the sends fail with EPERM, as an
+// iptables DROP in OUTPUT does.
+type erroringPacketConn struct {
+	net.PacketConn
+	errPermille int
+	failed      *atomic.Uint64
+}
+
+func (c *erroringPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if mrand.IntN(1000) < c.errPermille {
+		c.failed.Add(1)
+		return 0, &net.OpError{Op: "write", Net: "udp", Err: syscall.EPERM}
+	}
+	return c.PacketConn.WriteTo(p, addr)
+}
+
+// A failed send must count as one lost datagram, not kill the KCP session
+// (found on a real server: an OUTPUT DROP rule hung every stream for 40 s).
+func TestKCPFECSurvivesSendErrors(t *testing.T) {
+	var failed atomic.Uint64
+	kcpfecPacketConnHook = func(pc net.PacketConn, _ bool) net.PacketConn {
+		return &erroringPacketConn{PacketConn: pc, errPermille: 30, failed: &failed}
+	}
+	t.Cleanup(func() { kcpfecPacketConnHook = nil })
+	echoPort, stop := startLocalTCPEchoTarget(t)
+	defer stop()
+	peer, tc := startKCPFECTest(t, echoPort)
+	addr := startCarrierEntry(t, forwardKCPFECTraffic, peer, tc, strconv.Itoa(echoPort))
+	for i := 0; i < 3; i++ {
+		carrierEchoRoundTrip(t, addr, 1024*1024)
+	}
+	if failed.Load() == 0 {
+		t.Fatal("no send failed")
 	}
 }
 

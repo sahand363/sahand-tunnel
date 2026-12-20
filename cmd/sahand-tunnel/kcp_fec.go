@@ -156,10 +156,24 @@ func (c *bpAEADPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	}
 	out = c.aead.Seal(out, out[:ns], p, c.sendAAD)
 	if _, err := c.PacketConn.WriteTo(out, addr); err != nil {
-		return 0, err
+		if errors.Is(err, net.ErrClosed) {
+			return 0, err
+		}
+		// A send error on a datagram socket (EPERM from a firewall DROP in
+		// OUTPUT, ENOBUFS under a burst, EHOSTUNREACH while a route flaps,
+		// a raw-socket error for method 33) is transient: treat it as one
+		// lost datagram. Returning it would make kcp-go close the whole
+		// session for good (notifyWriteError), so every stream on it would
+		// hang until the smux keepalive gives up.
+		bpTxDropped.Add(1)
+		return len(p), nil
 	}
 	return len(p), nil
 }
+
+// bpTxDropped counts outgoing datagrams whose send failed and were treated as
+// lost (methods 31 and 33).
+var bpTxDropped atomic.Uint64
 
 func (c *bpAEADPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	c.rmu.Lock()
