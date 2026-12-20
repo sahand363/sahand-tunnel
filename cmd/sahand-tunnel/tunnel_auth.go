@@ -2,6 +2,8 @@ package main
 
 // Peer authentication for the per-method tunnel listener started by the
 // generic path of syncServerListeners (handleIncomingTunnelConn in engine.go).
+// (Methods 04 and 06 were removed on 2026-12-17; only the 08 TCP fallback
+// still uses this listener, with binary framing.)
 // Only method 04 (HTTP CONNECT) still uses the HTTP text request there; 06 and
 // the TCP fallback of 08 send the same credential in the binary request of
 // tunnel_binframe.go. 02 gRPC, 03 HTTP/2, 05 ShadowTLS v3 and 07 Trojan run

@@ -15,8 +15,8 @@ import (
 	"github.com/xtaci/smux"
 )
 
-// Tests for methods 21 (TCP Multiplex) and 22 (WebSocket Multiplex) on the
-// shared smux v2 engine (mux_smux.go).
+// Tests for method 22 (WebSocket Multiplex) on the smux v2 engine
+// (mux_smux.go). Method 21 (TCP Multiplex) was removed on 2026-12-17.
 
 type muxMethodCase struct {
 	id    int
@@ -29,7 +29,6 @@ type muxMethodCase struct {
 }
 
 var muxMethodCases = []muxMethodCase{
-	{21, tcpMuxLabel, dialTCPMuxCarrier, startTCPMultiplexServerListener, forwardTCPMultiplexTraffic, probeTCPMultiplex, pushTCPMultiplexParitySync},
 	{22, wsMuxLabel, dialWSMuxCarrier, startWSMultiplexServerListener, forwardWSMultiplexTraffic, probeWSMultiplex, pushWSMultiplexParitySync},
 }
 
@@ -321,26 +320,5 @@ func TestMuxReconnectAfterDeadSession(t *testing.T) {
 				t.Fatalf("expected a fresh live session after reconnect")
 			}
 		})
-	}
-}
-
-func TestTCPMuxHandshakeWrongTagRejected(t *testing.T) {
-	c := muxMethodCases[0]
-	peer, tc, _ := setupCarrierTestEnv(t, c.id)
-	startMuxTestServer(t, c, peer, tc)
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(tc.ListenPort)), 2*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	nonce := make([]byte, tcpMuxChallengeLen)
-	if _, err := io.ReadFull(conn, nonce); err != nil {
-		t.Fatal(err)
-	}
-	_, _ = conn.Write(make([]byte, tcpMuxTagLen))
-	var b [1]byte
-	if n, _ := conn.Read(b[:]); n != 0 {
-		t.Fatalf("server answered %x to a wrong tag; expected silent close", b[:n])
 	}
 }

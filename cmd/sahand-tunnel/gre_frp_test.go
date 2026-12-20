@@ -221,7 +221,7 @@ func TestGREFRPForwardingFailoverRestorationAndLifecycle(t *testing.T) {
 	tc.ForwardPorts = syncForwardPortsCSVFromRules(tc.GREFRP)
 
 	stateMu.Lock()
-	appCfg.Servers[0].Tunnels[24] = tc
+	testSetTunnelByID(&appCfg.Servers[0], tc)
 	peer = appCfg.Servers[0]
 	stateMu.Unlock()
 

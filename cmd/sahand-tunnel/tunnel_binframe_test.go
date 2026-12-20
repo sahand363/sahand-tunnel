@@ -14,7 +14,8 @@ import (
 	"time"
 )
 
-// Binary request framing of method 06 / 08-fallback (tunnel_binframe.go).
+// Binary request framing of the 08 TCP fallback (tunnel_binframe.go; method 06
+// used it too until it was removed on 2026-12-17).
 
 func setupBinTunnelTest(t *testing.T, methodID int, forwardPort string) (ServerPeer, TunnelConfig) {
 	t.Helper()
@@ -51,7 +52,7 @@ func binExchange(t *testing.T, addr string, msg []byte) []byte {
 }
 
 func TestBinTunnelNoTextMarkers(t *testing.T) {
-	peer, _ := setupBinTunnelTest(t, 6, "1")
+	peer, _ := setupBinTunnelTest(t, 8, "1")
 	msg, err := encodeBinTunnelRequest(peer, binTunnelKindForward, "8080", buildMasterTimeHeader(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -68,7 +69,7 @@ func TestBinTunnelNoTextMarkers(t *testing.T) {
 }
 
 func TestBinTunnelProbeAuthAndReplay(t *testing.T) {
-	peer, tc := setupBinTunnelTest(t, 6, "1")
+	peer, tc := setupBinTunnelTest(t, 8, "1")
 	addr, stop := startSharedTunnelListener(t, peer.ID, tc)
 	defer stop()
 
@@ -119,7 +120,7 @@ func TestBinTunnelForwardPortsAndHalfClose(t *testing.T) {
 		}
 	}()
 	allowed := strconv.Itoa(tln.Addr().(*net.TCPAddr).Port)
-	peer, tc := setupBinTunnelTest(t, 6, allowed)
+	peer, tc := setupBinTunnelTest(t, 8, allowed)
 	addr, stop := startSharedTunnelListener(t, peer.ID, tc)
 	defer stop()
 
@@ -160,7 +161,7 @@ func TestBinTunnelForwardPortsAndHalfClose(t *testing.T) {
 }
 
 func TestBinTunnelSync(t *testing.T) {
-	peer, tc := setupBinTunnelTest(t, 6, "1")
+	peer, tc := setupBinTunnelTest(t, 8, "1")
 	addr, stop := startSharedTunnelListener(t, peer.ID, tc)
 	defer stop()
 
@@ -229,23 +230,4 @@ func TestQUICTCPFallbackBinaryFraming(t *testing.T) {
 	}
 	addr := startCarrierEntry(t, forwardQUICStreamTCPFallback, peer, tc, strconv.Itoa(echoPort))
 	carrierEchoRoundTrip(t, addr, 200*1024)
-}
-
-func TestTCPRelayEndToEnd(t *testing.T) {
-	echoPort, stopEcho := startLocalTCPEchoTarget(t)
-	defer stopEcho()
-	peer, tc := setupBinTunnelTest(t, 6, strconv.Itoa(echoPort))
-	raw, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer raw.Close()
-	tc.ListenPort = raw.Addr().(*net.TCPAddr).Port
-	go acceptTunnelServerLoop(raw, peer.ID, tc)
-
-	addr := startCarrierEntry(t, forwardTCPRelayTraffic, peer, tc, strconv.Itoa(echoPort))
-	carrierEchoRoundTrip(t, addr, 200*1024)
-	if !pushParitySyncOverMethod(peer, tc, 4) {
-		t.Fatalf("method 06 parity sync failed")
-	}
 }

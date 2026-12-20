@@ -248,7 +248,7 @@ func TestMethod27PureAndNoiseAdaptersStrictVerificationAndForwarding(t *testing.
 		m27.SpoofNative.AdapterPort = adapterPort
 
 		stateMu.Lock()
-		appCfg.Servers[0].Tunnels[26] = m27
+		testSetTunnelByID(&appCfg.Servers[0], m27)
 		peer = appCfg.Servers[0]
 		stateMu.Unlock()
 

@@ -135,7 +135,7 @@ func TestSpoofWGProbeParitySyncAndBidirectionalForwarding(t *testing.T) {
 	tc.ForwardPorts = strconv.Itoa(tcpTargetPort) + "," + strconv.Itoa(udpTargetPort)
 
 	stateMu.Lock()
-	appCfg.Servers[0].Tunnels[25] = tc
+	testSetTunnelByID(&appCfg.Servers[0], tc)
 	peer = appCfg.Servers[0]
 	stateMu.Unlock()
 
