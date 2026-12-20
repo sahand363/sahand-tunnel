@@ -131,7 +131,11 @@ func enableKeepAlive(c net.Conn) {
 func verifyCertPin(rawCerts [][]byte, expectedPin string) error {
 	expectedPin = strings.ToLower(strings.TrimSpace(strings.ReplaceAll(expectedPin, ":", "")))
 	if expectedPin == "" {
-		return nil
+		// Fail closed: without a pin the self-signed carrier certificate
+		// cannot be authenticated, so any on-path attacker could present
+		// its own. The Master learns the Agent's pin from the Agent's first
+		// authenticated sync; until then its TLS dials to the Agent wait.
+		return errors.New("certificate pin unknown: waiting for the peer's first sync")
 	}
 	if len(rawCerts) == 0 {
 		return errors.New("no peer certificate presented")
@@ -144,9 +148,19 @@ func verifyCertPin(rawCerts [][]byte, expectedPin string) error {
 	return nil
 }
 
+// verifyOptionalCertPin is for dialers whose certificate chain is already
+// verified by a pairing-derived CA (InsecureSkipVerify false, e.g. method 20):
+// the pin is an extra, optional check there and an empty pin is fine.
+func verifyOptionalCertPin(rawCerts [][]byte, expectedPin string) error {
+	if strings.TrimSpace(expectedPin) == "" {
+		return nil
+	}
+	return verifyCertPin(rawCerts, expectedPin)
+}
+
 // pinVerifyConnection returns a tls VerifyConnection callback that enforces the
-// SHA-256 certificate pin of the peer's leaf certificate (empty pin = no check,
-// matching verifyCertPin semantics for legacy pairings).
+// SHA-256 certificate pin of the peer's leaf certificate (empty pin = refused,
+// see verifyCertPin).
 func pinVerifyConnection(pin string) func(tls.ConnectionState) error {
 	return func(cs tls.ConnectionState) error {
 		raw := make([][]byte, 0, len(cs.PeerCertificates))

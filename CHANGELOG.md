@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.5.0 — 2026-12-20 — Panel update button; security fixes
+
+**Update Master and Agent together** (this release also contains the 2026-12-17 method changes below). Tag this commit `v0.5.0`: the release workflow then publishes the first stable release the installer and the panel follow.
+
+### New: Update button in the panel
+- Top bar button (download icon) with a green dot when a newer build exists. The dialog shows the installed version, the newest one on GitHub and the channel; **Update now** starts `/usr/local/bin/sahand-tunnel-update` in its own transient systemd unit (`systemd-run`), so the installer can restart the service without killing itself. The panel then polls `/api/v1/health` (which now also returns `version`) and reloads when the new version answers.
+- API: `GET /api/v1/update` (cached 15 min, `?refresh=1` forces a check), `POST /api/v1/update` (JSON only, so a cross-site form cannot trigger it; one update at a time). File: `update.go`, `web/src/UpdateButton.tsx`.
+- Channels: a release build (`vX.Y.Z`) follows the newest stable GitHub release that has binaries and is at least v0.5.0 (the old 0.1.x/0.3.0 releases are ignored); a dev build (`dev-<commit>`) follows the rolling `dev` pre-release.
+
+### Installer
+- `SAHAND_CHANNEL=auto|stable|dev` (default `auto`: newest stable release ≥ v0.5.0 with binaries, otherwise `dev`). Before this every install and update took the rolling `dev` build.
+- Turns on NTP (`timedatectl set-ntp true`), needed for the shorter credential window below.
+- `sahand-tunnel-domain` restarts the service at the end so the panel moves to 127.0.0.1 (see below).
+
+### Security / reliability fixes
+- **Pairing no longer dies after a year.** The token's `exp` (one year) was re-checked on every connection, so every tunnel would stop with `token has expired` 365 days after pairing. The expiry now only applies to a *new* pairing (`parseAndValidateToken`); established peers use `parseStoredToken` (signature checked, no expiry). The verified payload is cached, so the Ed25519 check and JSON parse no longer run on every connection. Test: `TestStoredTokenSurvivesPairingExpiry`.
+- **Certificate pin fails closed.** `verifyCertPin` accepted any certificate when the pin was empty; the Master has no pin for an Agent until the Agent's first authenticated sync, so its TLS dials to the Agent could be intercepted until then. An empty pin is now refused (the Master's TLS dials wait for the Agent's first sync, which reaches the Master over any method). Method 20 keeps its optional pin because its chain is verified against the pairing CA (`verifyOptionalCertPin`). Test: `TestVerifyCertPinFailsClosedWhenEmpty`.
+- **Credential window 24 h → 15 min** (`wssAuthSkewWindowSec`, used by every timestamped credential and the Chameleon hello). The nonce cache lives in memory, so after a restart a captured credential could be replayed for up to the whole window. Both servers need a synced clock.
+- **Panel off the public IP once a domain is set.** With `panel_url` = `https://…` (Caddy), the panel listens on `127.0.0.1:<port>` instead of `0.0.0.0`, so the password and `st2.` tokens never go as plain HTTP to the IP. IP mode is unchanged. Test: `TestPanelListenAddrLoopbackWithDomain`.
+- **Method 33:** idle PCK flows (one per Master session, each on a new ephemeral port) are pruned after 10 min instead of kept forever. Test: `TestPCKIdleFlowsArePruned`.
+
+### README
+- `st1.` → `st2.` everywhere (the code has rejected `st1.` tokens for a while); the token is signed, not encrypted, and must be kept secret.
+- Config path `/etc/sahand-tunnel/config.json` (was `/opt/sahand-tunnel/data/…`), panel port chosen automatically, update button, channels, clock and domain notes.
+
 ## 2026-12-17 — 10 methods removed; 3 experimental BackPack-style methods (31–33)
 
 **Update Master and Agent together.** An older Agent only accepts a synced tunnel list with exactly 30 entries, which this build no longer sends; the pairing token itself is unchanged (still 30 ports, see below).

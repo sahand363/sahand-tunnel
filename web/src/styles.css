@@ -1489,3 +1489,139 @@ select:focus-visible {
     font-size: 15px;
   }
 }
+
+/* Update button (top bar) and dialog */
+.update-button {
+  position: relative;
+}
+
+.update-dot {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--green);
+  box-shadow: 0 0 8px rgba(54, 201, 143, 0.5);
+}
+
+.update-dot.busy {
+  background: var(--amber);
+  animation: update-pulse 1s ease-in-out infinite;
+}
+
+@keyframes update-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@keyframes update-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.update-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 14px;
+  background: rgba(5, 9, 20, 0.7);
+  backdrop-filter: blur(6px);
+}
+
+.update-card {
+  width: min(440px, 100%);
+  padding: 18px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+}
+
+.update-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+
+.update-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.update-rows {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.update-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--input);
+  font-size: 12.5px;
+}
+
+.update-row span {
+  color: var(--muted);
+}
+
+.update-row strong {
+  overflow-wrap: anywhere;
+  text-align: right;
+}
+
+.update-note {
+  margin-bottom: 10px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.update-note.ok {
+  color: var(--green);
+  background: rgba(54, 201, 143, 0.08);
+}
+
+.update-note.warn {
+  color: var(--amber);
+  background: rgba(229, 169, 59, 0.1);
+}
+
+.update-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.update-primary {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.update-actions button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.update-actions .spin {
+  animation: update-spin 0.9s linear infinite;
+}

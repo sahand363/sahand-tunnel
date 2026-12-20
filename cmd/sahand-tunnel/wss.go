@@ -42,7 +42,12 @@ const (
 	wssDefaultPingInterval   = 25 * time.Second
 	wssCloseGraceTimeout     = 3 * time.Second
 	wssCloseHandshakeTimeout = 5 * time.Second
-	wssAuthSkewWindowSec     = 86400
+	// Clock-skew tolerance for every timestamped credential (WSS, shared
+	// listener, carriers, Chameleon hello). It is also the replay window: the
+	// nonce cache lives in memory, so after a restart a captured credential
+	// could be replayed for up to this long. 15 min instead of the former 24 h;
+	// both servers must keep their clocks in sync (the installer turns on NTP).
+	wssAuthSkewWindowSec = 900
 )
 
 var (

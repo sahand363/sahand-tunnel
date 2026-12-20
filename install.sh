@@ -2,6 +2,12 @@
 set -Eeuo pipefail
 
 REPO="sahand363/sahand-tunnel"
+# Release channel: auto (default) | stable | dev
+#   stable = newest GitHub release vX.Y.Z (>= MIN_STABLE) that has binaries
+#   dev    = rolling "dev" pre-release built from every push to main
+#   auto   = stable when one exists, otherwise dev
+CHANNEL="${SAHAND_CHANNEL:-auto}"
+MIN_STABLE="0.5.0"
 VERSION_URL="https://github.com/${REPO}/releases/download/dev"
 RAW_INSTALLER="https://raw.githubusercontent.com/${REPO}/main/install.sh"
 
@@ -128,6 +134,12 @@ install_spoof_core() {
 }
 
 install_spoof_core
+
+# Timestamped tunnel credentials allow 15 minutes of clock difference between
+# the two servers, so keep the clock synced.
+if command -v timedatectl >/dev/null 2>&1; then
+    timedatectl set-ntp true >/dev/null 2>&1 || true
+fi
 
 log "Checking existing installation"
 
@@ -259,6 +271,45 @@ else:
     raise SystemExit("Could not find an available port")
 PY
 )" || fail "Could not select an application port."
+fi
+
+log "Selecting release channel (${CHANNEL})"
+
+STABLE_TAG=""
+if [ "$CHANNEL" != "dev" ]; then
+    STABLE_TAG="$(curl -fsSL --max-time 15 -H 'Accept: application/vnd.github+json' \
+        "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null \
+        | python3 -c '
+import json, sys
+min_v = sys.argv[1]
+def ver(t):
+    t = t.lower().lstrip("v").split("-")[0]
+    out = []
+    for p in t.split("."):
+        try:
+            out.append(int(p))
+        except ValueError:
+            out.append(0)
+    return out + [0] * (3 - len(out))
+try:
+    r = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+names = {a.get("name") for a in r.get("assets", [])}
+need = {"SHA256SUMS", "sahand-tunnel-linux-amd64", "sahand-tunnel-linux-arm64"}
+tag = r.get("tag_name", "")
+if tag and not r.get("prerelease") and not r.get("draft") and need <= names and ver(tag) >= ver(min_v):
+    print(tag)
+' "$MIN_STABLE" 2>/dev/null || true)"
+fi
+
+if [ -n "$STABLE_TAG" ]; then
+    VERSION_URL="https://github.com/${REPO}/releases/download/${STABLE_TAG}"
+    echo "Using stable release ${STABLE_TAG}."
+elif [ "$CHANNEL" = "stable" ]; then
+    fail "No stable release (>= v${MIN_STABLE}) with binaries was found. Run again with SAHAND_CHANNEL=dev to install the development build."
+else
+    echo "Using the development build (dev)."
 fi
 
 log "Downloading application"
@@ -577,9 +628,13 @@ if [ "$OK" -ne 1 ]; then
     exit 1
 fi
 
+# The panel now listens on 127.0.0.1 only (reachable through Caddy/HTTPS).
+systemctl restart sahand-tunnel || true
+
 echo
 echo "Domain and HTTPS configured successfully."
 echo "Panel: https://${DOMAIN}"
+echo "The panel is now only reachable through this domain (not http://IP:port)."
 DOMAIN_SCRIPT
 
 chmod 0755 /usr/local/bin/sahand-tunnel-domain

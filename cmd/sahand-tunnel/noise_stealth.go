@@ -873,7 +873,7 @@ func loadResponderNoiseKeyMaterial(cfg Config, peer ServerPeer) (localStatic noi
 			mPubHex = strings.TrimSpace(cfg.MasterNoiseStaticPublicKey)
 		}
 		if mPubHex == "" {
-			if tp, tErr := parseAndValidateToken(peer.Token); tErr == nil {
+			if tp, tErr := parseStoredToken(peer.Token); tErr == nil {
 				mPubHex = tp.MasterNoiseStaticPublicKey
 			}
 		}
@@ -897,7 +897,7 @@ func resolveExpectedRemoteStaticPublicKey(cfg Config, peer ServerPeer) ([]byte, 
 	if cfg.Role == "agent" {
 		pubHex := strings.TrimSpace(peer.MasterNoiseStaticPublicKey)
 		if pubHex == "" {
-			if tp, err := parseAndValidateToken(peer.Token); err == nil {
+			if tp, err := parseStoredToken(peer.Token); err == nil {
 				pubHex = tp.MasterNoiseStaticPublicKey
 			}
 		}
@@ -1099,7 +1099,7 @@ func handleNoiseBootstrapRequest(conn net.Conn, peer ServerPeer, rawReq []byte, 
 		masterSignPubHex = strings.TrimSpace(cfgSnapshot.TrustedMasterSigningPublicKey)
 	}
 	if masterSignPubHex == "" {
-		if tp, tErr := parseAndValidateToken(peer.Token); tErr == nil {
+		if tp, tErr := parseStoredToken(peer.Token); tErr == nil {
 			masterSignPubHex = tp.MasterSigningPublicKey
 		}
 	}

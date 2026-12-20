@@ -109,6 +109,11 @@ func TestProcessIncomingSyncNoWildcardMatch(t *testing.T) {
 // HTTP Upgrade and SSH cases went with methods 23 and 13).
 func TestFingerprintChangedMethodsLoopbackProbe(t *testing.T) {
 	peer, _ := setupWSSTestEnv(t)
+	// Pins fail closed now: the dialer must know the listener's pin (on
+	// loopback the listener uses this node's own certificate).
+	stateMu.RLock()
+	peer.RemoteCertPin = appCfg.CertPin
+	stateMu.RUnlock()
 	cases := []struct {
 		id    int
 		start func(ServerPeer, TunnelConfig) (net.Listener, error)

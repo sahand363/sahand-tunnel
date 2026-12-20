@@ -279,7 +279,16 @@ type pckFlow struct {
 	rcvNxt  uint32
 	tsRec   uint32
 	flagIdx int
+	seen    time.Time // last packet in either direction (idle flows are pruned)
 }
+
+// pckFlowIdle / pckFlowPruneAt: the Master opens every session from a new
+// ephemeral port, so the server side would otherwise keep one flow per old
+// session forever.
+const (
+	pckFlowIdle    = 10 * time.Minute
+	pckFlowPruneAt = 64
+)
 
 type pckConn struct {
 	link      pckLink
@@ -317,11 +326,20 @@ func (c *pckConn) tsNow() uint32 {
 }
 
 func (c *pckConn) flowLocked(key string) *pckFlow {
+	now := time.Now()
 	f, ok := c.flows[key]
 	if !ok {
+		if len(c.flows) >= pckFlowPruneAt {
+			for k, old := range c.flows {
+				if now.Sub(old.seen) > pckFlowIdle {
+					delete(c.flows, k)
+				}
+			}
+		}
 		f = &pckFlow{sndNxt: randomU32(), localIP: c.localIP}
 		c.flows[key] = f
 	}
+	f.seen = now
 	return f
 }
 

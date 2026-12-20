@@ -182,7 +182,7 @@ func dialMTLSStreamSession(
 		MinVersion:         tls.VersionTLS13,
 		NextProtos:         []string{mtlsALPN},
 		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-			return verifyCertPin(rawCerts, pin)
+			return verifyOptionalCertPin(rawCerts, pin) // chain already verified against the pairing CA
 		},
 	}
 

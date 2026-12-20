@@ -253,6 +253,7 @@ func runServer() error {
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = fmt.Sprintf(":%d", cfg.PanelPort)
 	}
+	cfg.ListenAddr = panelListenAddr(cfg)
 	if cfg.AdminUsername == "" || cfg.AdminSalt == "" || cfg.AdminHash == "" {
 		return errors.New("administrator credentials are missing")
 	}
@@ -308,6 +309,7 @@ func runServer() error {
 	mux.HandleFunc("/api/v1/tunnels/spoof-wg", requireAuth(handleSpoofWGAction))
 	mux.HandleFunc("/api/v1/tunnels/spoof-native", requireAuth(handleSpoofNativeAction))
 	mux.HandleFunc("/api/v1/analytics", requireAuth(handleAnalytics))
+	mux.HandleFunc("/api/v1/update", requireAuth(handleUpdate))
 
 	mux.HandleFunc("/assets/", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -1540,7 +1542,27 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_, _ = io.WriteString(w, `{"status":"ok"}`)
+	// The version lets the panel see when an update has finished.
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok", "version": AppVersion})
+}
+
+// panelListenAddr keeps the panel off the public interface once a domain with
+// HTTPS (Caddy on this server) is configured: the panel then listens on
+// 127.0.0.1 only, so the password and pairing tokens never travel as plain
+// HTTP to the server's IP. Without a domain it keeps the configured address.
+func panelListenAddr(cfg Config) string {
+	addr := strings.TrimSpace(cfg.ListenAddr)
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(cfg.PanelURL)), "https://") {
+		return addr
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		return net.JoinHostPort("127.0.0.1", port)
+	}
+	return addr
 }
 
 func clientIP(r *http.Request) string {

@@ -21,6 +21,7 @@ import {
   Trash2,
 } from "lucide-react";
 import logoUrl from "./assets/logo.svg";
+import UpdateButton from "./UpdateButton";
 
 type Tab = "servers" | "tunnels" | "analytics";
 type Role = "master" | "agent";
@@ -475,7 +476,7 @@ export default function App() {
   });
 
   const [role, setRole] = useState<Role>("master");
-  const [appVersion, setAppVersion] = useState("0.4.5");
+  const [appVersion, setAppVersion] = useState("0.5.0");
   const [masterTime, setMasterTime] = useState("");
   const [servers, setServers] = useState<ServerPeer[]>([]);
   const [selectedServerID, setSelectedServerID] = useState<string>(() => {
@@ -1252,6 +1253,8 @@ export default function App() {
               {role === "master" ? "M" : "A"}
             </span>
           </div>
+
+          <UpdateButton />
 
           <button
             className="icon-button theme-button"

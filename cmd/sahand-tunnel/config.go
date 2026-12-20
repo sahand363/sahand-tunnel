@@ -1574,6 +1574,9 @@ func signTokenPayloadEd25519(tp TokenPayload, masterSigningPrivKeyHex string) (s
 	return hex.EncodeToString(sig), nil
 }
 
+// tokenClock is the clock used to stamp new pairing tokens (tests move it).
+var tokenClock = time.Now
+
 func generatePeerToken(cfg Config, peer ServerPeer) (string, error) {
 	signPrivHex, signPubHex, _, noisePubHex, err := resolveMasterKeyMaterial(cfg)
 	if err != nil {
@@ -1606,7 +1609,7 @@ func generatePeerToken(cfg Config, peer ServerPeer) (string, error) {
 		cv = 1
 	}
 
-	now := time.Now()
+	now := tokenClock()
 	zName, zOff := now.Zone()
 
 	tp := TokenPayload{
@@ -1638,7 +1641,46 @@ func generatePeerToken(cfg Config, peer ServerPeer) (string, error) {
 	return tokenPrefixV2 + base64.RawURLEncoding.EncodeToString(raw), nil
 }
 
+// parseAndValidateToken verifies a pairing token as presented for a NEW
+// pairing: signature, structure and expiry. The expiry only limits how long a
+// generated token can be used to pair; it is not re-checked for a peer that is
+// already paired (see parseStoredToken).
 func parseAndValidateToken(rawToken string) (TokenPayload, error) {
+	return parseTokenCore(rawToken, true)
+}
+
+// storedTokenCache keeps the verified payload of tokens of established peers,
+// so the Ed25519 check and JSON parse do not run on every connection.
+var (
+	storedTokenMu    sync.Mutex
+	storedTokenCache = make(map[string]TokenPayload)
+)
+
+// parseStoredToken verifies the token of an already paired peer: signature and
+// structure, but NOT expiry, so a pairing keeps working after the token's
+// one-year pairing window has passed. Results are cached by token string.
+func parseStoredToken(rawToken string) (TokenPayload, error) {
+	key := strings.TrimSpace(rawToken)
+	storedTokenMu.Lock()
+	if tp, ok := storedTokenCache[key]; ok {
+		storedTokenMu.Unlock()
+		return tp, nil
+	}
+	storedTokenMu.Unlock()
+	tp, err := parseTokenCore(key, false)
+	if err != nil {
+		return tp, err
+	}
+	storedTokenMu.Lock()
+	if len(storedTokenCache) > 1024 {
+		storedTokenCache = make(map[string]TokenPayload)
+	}
+	storedTokenCache[key] = tp
+	storedTokenMu.Unlock()
+	return tp, nil
+}
+
+func parseTokenCore(rawToken string, checkExpiry bool) (TokenPayload, error) {
 	var tp TokenPayload
 	trimmed := strings.TrimSpace(rawToken)
 	if len(trimmed) > maxTokenWireSize {
@@ -1660,7 +1702,7 @@ func parseAndValidateToken(rawToken string) (TokenPayload, error) {
 		return tp, fmt.Errorf("invalid token JSON payload: %w", err)
 	}
 
-	if time.Now().Unix() > tp.Exp {
+	if checkExpiry && time.Now().Unix() > tp.Exp {
 		return tp, errors.New("token has expired")
 	}
 
@@ -1828,7 +1870,7 @@ func derivePeerAuthKey(cfg Config, peer ServerPeer) ([]byte, error) {
 		return nil, errors.New("peer token is missing")
 	}
 
-	tp, err := parseAndValidateToken(peer.Token)
+	tp, err := parseStoredToken(peer.Token)
 	if err != nil {
 		return nil, err
 	}
