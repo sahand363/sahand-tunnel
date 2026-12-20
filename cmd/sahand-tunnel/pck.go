@@ -43,7 +43,9 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -434,6 +436,77 @@ func iptablesArgs(op string, rule []string) []string {
 	return append([]string{rule[0], rule[1], op, rule[2]}, rule[3:]...)
 }
 
+// The ports whose rules this process installed are also kept in a small
+// state file next to config.json, so rules left behind by a crash or a
+// SIGKILL are removed the next time method 33 starts (the Master's ports are
+// ephemeral and would otherwise pile up, 3 rules per session, forever), and
+// SIGINT/SIGTERM (systemctl stop/restart) removes them before the process
+// exits.
+var (
+	pckFwMu     sync.Mutex
+	pckFwActive = map[*pckFirewall]struct{}{}
+	pckFwInit   sync.Once
+)
+
+func pckFirewallStateFile() string {
+	return filepath.Join(filepath.Dir(configPath()), "pck-firewall-ports")
+}
+
+// pckWriteStateLocked rewrites the state file from pckFwActive.
+func pckWriteStateLocked() {
+	var b strings.Builder
+	for fw := range pckFwActive {
+		if len(fw.rules) > 0 {
+			b.WriteString(strconv.Itoa(fw.port))
+			b.WriteByte('\n')
+		}
+	}
+	path := pckFirewallStateFile()
+	if b.Len() == 0 {
+		_ = os.Remove(path)
+		return
+	}
+	_ = os.WriteFile(path, []byte(b.String()), 0600)
+}
+
+// pckSweepStaleRules removes the rules of every port listed in the state
+// file (left by an earlier run of this install that did not exit cleanly).
+func pckSweepStaleRules() {
+	data, err := os.ReadFile(pckFirewallStateFile())
+	if err != nil {
+		return
+	}
+	n := 0
+	for _, line := range strings.Fields(string(data)) {
+		port, err := strconv.Atoi(line)
+		if err != nil || port <= 0 || port > 65535 {
+			continue
+		}
+		for _, r := range pckRules(port) {
+			for exec.Command("iptables", iptablesArgs("-D", r)...).Run() == nil {
+				n++
+			}
+		}
+	}
+	_ = os.Remove(pckFirewallStateFile())
+	if n > 0 {
+		log.Printf("[method 33 TCP+PCK] removed %d stale iptables rules left by an earlier run", n)
+	}
+}
+
+// releaseAllPCKFirewalls removes every rule this process installed.
+func releaseAllPCKFirewalls() {
+	pckFwMu.Lock()
+	var all []*pckFirewall
+	for fw := range pckFwActive {
+		all = append(all, fw)
+	}
+	pckFwMu.Unlock()
+	for _, fw := range all {
+		fw.release()
+	}
+}
+
 // acquirePCKFirewall installs the rules (only those not already present).
 func acquirePCKFirewall(port int) *pckFirewall {
 	fw := &pckFirewall{port: port}
@@ -444,6 +517,10 @@ func acquirePCKFirewall(port int) *pckFirewall {
 		log.Printf("[method 33 TCP+PCK] iptables not found: kernel RSTs are not suppressed on port %d, the tunnel will be unreliable", port)
 		return fw
 	}
+	pckFwInit.Do(func() {
+		pckSweepStaleRules()
+		pckInstallSignalCleanup(releaseAllPCKFirewalls)
+	})
 	for _, r := range pckRules(port) {
 		if exec.Command("iptables", iptablesArgs("-C", r)...).Run() == nil {
 			continue
@@ -454,6 +531,12 @@ func acquirePCKFirewall(port int) *pckFirewall {
 		}
 		fw.rules = append(fw.rules, r)
 	}
+	if len(fw.rules) > 0 {
+		pckFwMu.Lock()
+		pckFwActive[fw] = struct{}{}
+		pckWriteStateLocked()
+		pckFwMu.Unlock()
+	}
 	return fw
 }
 
@@ -461,12 +544,19 @@ func (fw *pckFirewall) release() {
 	if fw == nil {
 		return
 	}
-	for _, r := range fw.rules {
+	pckFwMu.Lock()
+	rules := fw.rules
+	fw.rules = nil
+	if _, ok := pckFwActive[fw]; ok {
+		delete(pckFwActive, fw)
+		pckWriteStateLocked()
+	}
+	pckFwMu.Unlock()
+	for _, r := range rules {
 		for exec.Command("iptables", iptablesArgs("-D", r)...).Run() == nil {
 			// remove every copy (also leftovers of a crash)
 		}
 	}
-	fw.rules = nil
 }
 
 // ---------------------------------------------------------------------------

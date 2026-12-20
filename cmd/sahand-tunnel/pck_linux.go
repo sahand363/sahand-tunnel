@@ -5,6 +5,8 @@ package main
 import (
 	"errors"
 	"net"
+	"os"
+	"os/signal"
 	"sync"
 	"syscall"
 	"time"
@@ -110,4 +112,19 @@ func (l *pckSystemLink) Close() error {
 		_ = syscall.Close(l.recvFD) // a blocked Recvfrom returns within SO_RCVTIMEO
 	})
 	return nil
+}
+
+// pckInstallSignalCleanup runs cleanup on SIGINT/SIGTERM, then lets the
+// signal terminate the process as it would have without the handler.
+func pckInstallSignalCleanup(cleanup func()) {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		sig := <-ch
+		cleanup()
+		signal.Reset(syscall.SIGINT, syscall.SIGTERM)
+		if s, ok := sig.(syscall.Signal); ok {
+			_ = syscall.Kill(os.Getpid(), s)
+		}
+	}()
 }
