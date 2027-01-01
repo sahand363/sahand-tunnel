@@ -248,6 +248,7 @@ func drawMenu(st menuStyle, info menuInfo) {
 	fmt.Println()
 	fmt.Println(st.dim("  SETUP"))
 	col(item("1", "Domain & SSL"), item("7", "Update"))
+	col(item("9", "Username & password"), "")
 	fmt.Println()
 	col("  "+st.red("[8]")+" Uninstall", item("0", "Exit"))
 	fmt.Println()

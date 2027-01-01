@@ -414,6 +414,9 @@ type NodeInfo struct {
 
 type Session struct {
 	ExpiresAt time.Time
+	// CredFP is the admin credential fingerprint at login; a session whose
+	// fingerprint no longer matches (username/password changed) is invalid.
+	CredFP string
 }
 
 // stableMethods are the transports considered production-ready: they have
@@ -710,11 +713,8 @@ func readPasswordFromStdin() (string, error) {
 		return "", err
 	}
 	password = strings.TrimRight(password, "\r\n")
-	if len(password) < 12 {
-		return "", errors.New("administrator password must contain at least 12 characters")
-	}
-	if len(password) > 1024 {
-		return "", errors.New("administrator password is too long")
+	if err := validateAdminPassword(password); err != nil {
+		return "", err
 	}
 	return password, nil
 }

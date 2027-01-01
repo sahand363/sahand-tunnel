@@ -126,8 +126,8 @@ func runInit(args []string) error {
 	if *adminUser != "" {
 		cfg.AdminUsername = strings.TrimSpace(*adminUser)
 	}
-	if cfg.AdminUsername == "" {
-		return errors.New("administrator username is required")
+	if err := validateAdminUsername(cfg.AdminUsername); err != nil {
+		return err
 	}
 
 	if *passwordStdin {
@@ -217,6 +217,8 @@ func runMenu() {
 			if err := cmd.Run(); err != nil {
 				fmt.Println("Update failed:", err)
 			}
+		case "9":
+			runChangeCredentials(reader, st)
 		case "8":
 			if runUninstall(reader) {
 				return

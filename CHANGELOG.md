@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — SSH menu: change panel username & password
+
+- **New SSH menu option `[9] Username & password`** (`sahand` → 9): change the panel administrator username and/or password. Enter keeps the current value; the password is typed hidden and asked twice. File: `admin_credentials.go`.
+- **Open panel sessions are signed out** as soon as the username or password changes (each session remembers a fingerprint of the credentials; checked against the config on every request, cached by mtime). No service restart, tunnels keep running. Test: `TestCredentialChangeInvalidatesSessions`.
+- **Minimum password length 12 → 8** characters (installer, `init --admin-password-stdin` and the menu share `validateAdminPassword`). Test: `TestAdminPasswordMinimumIsEight`.
+
 ## v0.5.0 — 2026-12-20 — Panel update button; security fixes
 
 **Update Master and Agent together** (this release also contains the 2026-12-17 method changes below). Tag this commit `v0.5.0`: the release workflow then publishes the first stable release the installer and the panel follow.

@@ -237,13 +237,13 @@ if [ "$KEEP_PASSWORD_FLAG" = "no" ]; then
     [ "$NO_MENU" != "1" ] || fail "Administrator password is missing. Run the installer interactively to complete setup."
 
     echo
-    echo "Create administrator password (minimum 12 characters)."
+    echo "Create administrator password (minimum 8 characters)."
 
     read_secret_tty -p "Password: " ADMIN_PASSWORD
     read_secret_tty -p "Confirm password: " ADMIN_PASSWORD_CONFIRM
 
     [ "$ADMIN_PASSWORD" = "$ADMIN_PASSWORD_CONFIRM" ] || fail "Passwords do not match."
-    [ "${#ADMIN_PASSWORD}" -ge 12 ] || fail "Password must contain at least 12 characters."
+    [ "${#ADMIN_PASSWORD}" -ge 8 ] || fail "Password must contain at least 8 characters."
     [ "${#ADMIN_PASSWORD}" -le 1024 ] || fail "Password is too long."
 fi
 

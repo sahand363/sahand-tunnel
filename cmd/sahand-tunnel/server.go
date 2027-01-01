@@ -1636,7 +1636,8 @@ func createSession() (string, error) {
 			delete(sessions, key)
 		}
 	}
-	sessions[token] = Session{ExpiresAt: now.Add(sessionTTL)}
+	fp, _ := currentCredentialFingerprint()
+	sessions[token] = Session{ExpiresAt: now.Add(sessionTTL), CredFP: fp}
 	return token, nil
 }
 
@@ -1653,6 +1654,11 @@ func validSession(r *http.Request) bool {
 		return false
 	}
 	if time.Now().After(session.ExpiresAt) {
+		delete(sessions, cookie.Value)
+		return false
+	}
+	// Username or password changed (SSH menu option 9): sign this session out.
+	if fp, ok := currentCredentialFingerprint(); !ok || fp != session.CredFP {
 		delete(sessions, cookie.Value)
 		return false
 	}
